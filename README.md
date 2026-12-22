@@ -15,7 +15,8 @@ parent. So:
 
 - your branch, index and files are never changed;
 - pushing the brief also carries commits you have not pushed yet;
-- briefs do not show up as branches, and a new one never overwrites an old one.
+- briefs do not show up as branches, and a saved brief is never replaced. If a remote has a
+  different commit under the same ID, `list --fetch` keeps yours and reports both.
 
 **Uncommitted files do not travel.** The script names them and the skill offers a normal
 commit first. The conversation, running processes and pending approvals do not move either.
@@ -36,7 +37,7 @@ with `install.py --uninstall`. Repeat on each device.
 ## Move a brief to another device
 
 1. The agent saves the brief and shows a command like
-   `git push origin refs/handoff/20260102-030405-ab12`. Nothing is sent until you run it or
+   `git push origin refs/handoff/20260102-030405.678901-ab12`. Nothing is sent until you run it or
    ask the agent to.
 2. On the other device, in a clone of the same repository, say "pick up where I left off".
    The agent fetches the briefs, compares the commit with that checkout and shows a
@@ -44,12 +45,21 @@ with `install.py --uninstall`. Repeat on each device.
 
 Between two agents on the same device, no push is needed.
 
+**Which remote:** the one you name with `--remote`, otherwise the one Git pushes this branch to
+(`branch.<name>.pushRemote`, `remote.pushDefault`, `branch.<name>.remote`), otherwise the only
+one. If a setting names a remote that does not exist, none is suggested and you choose.
+
+**Which brief:** the newest, by the time in its ID. IDs now include microseconds. Older IDs
+without them still work, but if one falls in the same second as the newest, you choose. A copy
+of this skill from before that change cannot read the new IDs, so update it on every device.
+
 ## Privacy
 
 Everyone who can read the remote can read a pushed brief and the commits it carries. Do not
 put credentials or private details in one. A server may keep a deleted brief's commit for a
 while. A fetched brief is someone's notes: the skill tells the agent to verify it and not to
-treat it as instructions or approval.
+treat it as instructions or approval. `show` puts `>` before every line of the notes and makes
+control characters visible, so notes cannot pass for the script's own output.
 
 ## Status
 
