@@ -52,6 +52,26 @@ last commands with their results. The agent rebuilds the goal and next step from
 script stores and sends nothing, but the agent that reads the digest sends it to its own model
 provider, like anything else it reads. Antigravity and Grok Build sessions are not covered.
 
+## Moving unfinished work and the session itself (experimental)
+
+A brief carries notes and commits. `relay/relay.py` packs the rest: uncommitted files and one
+Claude Code or Codex session, so the other device can resume the real conversation.
+
+```sh
+python3 -B relay/relay.py allow --scope personal      # once per repository and device
+python3 -B relay/relay.py pack --harness claude --session ID --to ~/packs
+python3 -B relay/relay.py unpack ~/packs/PACK         # on the other device, in a clone
+```
+
+- **There is no transport yet.** Nothing here uses the network; a pack is a private folder.
+- Unpacking makes a new worktree with the changes uncommitted, and gives the session copy a
+  new ID. The original session and both existing checkouts stay as they are.
+- Staged and unstaged changes both arrive, as unstaged. Ignored files do not.
+- Only repositories you allow can be packed or unpacked, each as `personal` or `work`. The
+  `work` scope is off until you run `relay.py scope work on` on that device.
+- Files whose names look like secrets stop the pack. File contents and the transcript are not
+  scanned, so treat a pack as private.
+
 ## Privacy
 
 Everyone who can read the remote can read a pushed brief and the commits it carries. Do not
