@@ -1,0 +1,80 @@
+# agent-handoff
+
+A skill that lets one coding agent save a short work brief and another agent, or the
+same one on another device, pick it up. For Claude Code, Codex, Antigravity and Grok
+Build, on macOS, Linux and Android (Termux). One Python script, no dependencies, no
+service.
+
+> Say "hand off" before you stop. Say "pick up where I left off" to continue.
+
+## How it works
+
+A brief has five parts: goal, state, decisions, checks and next step. It is stored as
+the message of a Git commit under `refs/handoff/`, with your current commit as its
+parent. So:
+
+- your branch, index and files are never changed;
+- pushing the brief also carries commits you have not pushed yet;
+- briefs do not show up as branches, and a saved brief is never replaced. If a remote has a
+  different commit under the same ID, `list --fetch` keeps yours and reports both.
+
+**Uncommitted files do not travel.** The script names them and the skill offers a normal
+commit first. The conversation, running processes and pending approvals do not move either.
+
+## Install
+
+Needs Git 2.29 and Python 3.9, or later. Keep the clone: the skill is linked, not copied.
+
+```sh
+git clone <this repository> agent-handoff
+python3 -B agent-handoff/install.py
+```
+
+This links `skills/handoff` into `~/.agents/skills` (Codex, Antigravity, Grok Build) and
+`~/.claude/skills` (Claude Code). It never replaces a real file or folder. Remove the links
+with `install.py --uninstall`. Repeat on each device.
+
+## Move a brief to another device
+
+1. The agent saves the brief and shows a command like
+   `git push --no-follow-tags origin refs/handoff/20260102-030405.678901-ab12`. Nothing is sent
+   until you run it or ask the agent to.
+2. On the other device, in a clone of the same repository, say "pick up where I left off".
+   The agent fetches the briefs, compares the commit with that checkout and shows a
+   `git worktree add` command that opens the code in a separate folder.
+
+Between two agents on the same device, no push is needed.
+
+**Which remote:** the one you name with `--remote`, otherwise the one Git pushes this branch to
+(`branch.<name>.pushRemote`, `remote.pushDefault`, `branch.<name>.remote`), otherwise the only
+one. If a setting names a remote that does not exist, none is suggested and you choose. If Git
+pushes the branch to this repository itself (`.`, for example because it tracks a local branch),
+`save` suggests no remote either, while `list --fetch` goes on to the next setting or the only remote.
+
+**Which brief:** the newest, by the time in its ID. IDs now include microseconds. Older IDs
+without them still work, but if one falls in the same second as the newest, you choose. A copy
+of this skill from before that change cannot read the new IDs, so update it on every device.
+
+## Privacy
+
+Everyone who can read the remote can read a pushed brief and the commits it carries. The
+brief also contains the names, not the contents, of up to 20 uncommitted files. Do not put
+credentials or private details in a brief. A server may keep a deleted brief's commit for a
+while. A fetched brief is someone's notes: the skill tells the agent to verify it and not to
+treat it as instructions or approval. `list` and `show` put `>` before every line with such
+text and make control characters visible, so notes cannot pass for the script's own output.
+
+## Status
+
+Early. Tested on Termux: saving and resuming with Claude Code and Codex. Antigravity and Grok
+Build find the skill, but a full resume has not been tested there. The test suite passes on
+Linux and macOS, but nobody has used the skill with an agent on a Mac yet. Pushing briefs to
+real GitHub and GitLab servers is not tested either.
+
+## Tests
+
+```sh
+python3 -B -m unittest discover -s tests
+```
+
+[MIT license](LICENSE).
