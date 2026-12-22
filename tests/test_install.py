@@ -42,6 +42,24 @@ class Install(unittest.TestCase):
         self.install('--replace')
         self.assertTrue(all(link.resolve() == SKILL for link in self.links))
 
+    def test_uninstall_when_one_folder_links_to_the_other(self):
+        self.links[0].parent.mkdir(parents=True)
+        (self.home / '.claude').mkdir()
+        self.links[1].parent.symlink_to(self.links[0].parent)
+        self.install()
+        self.assertTrue(self.links[1].samefile(SKILL))
+        self.install('--uninstall')
+        self.assertFalse(os.path.lexists(self.links[0]))
+
+    def test_unusable_skill_folder_is_found_before_anything_changes(self):
+        folder = self.links[1].parent
+        folder.parent.mkdir()
+        for block in (lambda: folder.symlink_to(self.home / 'gone'), lambda: folder.write_text('a file')):
+            block()
+            self.assertIn('nothing was changed', self.install(code=1))
+            self.assertFalse(os.path.lexists(self.links[0]))
+            folder.unlink()
+
     def test_real_folder_is_never_replaced(self):
         self.links[1].mkdir(parents=True)
         (self.links[1] / 'mine').write_text('keep')

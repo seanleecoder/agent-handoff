@@ -27,7 +27,7 @@ import tempfile
 import time
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'skills/handoff'))
-from handoff import Problem, branch, head, pick_remote  # noqa: E402
+from handoff import Problem, branch, commit_at, pick_remote  # noqa: E402
 from recover import mentions, stores  # noqa: E402
 
 FORMAT = 1
@@ -94,7 +94,7 @@ def identity(url):
 
 
 def this_repo(remote=None):
-    name = pick_remote(remote)
+    name = pick_remote(remote, sending=False)  # It only names the repository; nothing is sent there.
     if not name:
         raise Problem('no single remote identifies this repository; pass --remote NAME')
     return identity(git('remote', 'get-url', name).strip())
@@ -206,7 +206,9 @@ def pack(args):
     folder = '"cwd":' + json.dumps(top, ensure_ascii=False)[:-1]
     if not mentions(main, [(folder + end).encode() for end in ('"', '/')]):
         raise Problem('that session never worked in %s' % top)
-    base = head()
+    base = commit_at('HEAD')
+    if not base:
+        raise Problem('this repository has no commit yet; make one first')
     commit, changed = snapshot(base)
     now = datetime.datetime.now(datetime.timezone.utc)
     ident = '%s-%s' % (now.strftime('%Y%m%d-%H%M%S'), secrets.token_hex(2))
