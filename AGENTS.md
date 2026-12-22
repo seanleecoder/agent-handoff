@@ -1,0 +1,10 @@
+# AGENTS.md: agent-handoff
+
+`skills/handoff/` is the whole installed skill: `SKILL.md` for the agent, `handoff.py` for the
+Git work. `install.py` links that folder and nothing else.
+
+1. Run `python3 -B -m unittest discover -s tests` before committing. Zero tests is a failure.
+2. `handoff.py` never pushes and never changes the branch, index or working tree.
+3. A failed Git command is an error, never an empty result.
+4. Standard library only, and Python 3.9 syntax: that is what macOS ships as `/usr/bin/python3`.
+5. Keep the README's Status section true. List only what was really tested.
