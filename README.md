@@ -23,7 +23,7 @@ commit first. The conversation, running processes and pending approvals do not m
 
 ## Install
 
-Needs Git and Python 3.9 or later. Keep the clone: the skill is linked, not copied.
+Needs Git 2.29 and Python 3.9, or later. Keep the clone: the skill is linked, not copied.
 
 ```sh
 git clone <this repository> agent-handoff
@@ -47,7 +47,9 @@ Between two agents on the same device, no push is needed.
 
 **Which remote:** the one you name with `--remote`, otherwise the one Git pushes this branch to
 (`branch.<name>.pushRemote`, `remote.pushDefault`, `branch.<name>.remote`), otherwise the only
-one. If a setting names a remote that does not exist, none is suggested and you choose.
+one. If a setting names a remote that does not exist, none is suggested and you choose. If Git
+pushes the branch to this repository itself (`.`, for example because it tracks a local branch),
+`save` suggests no remote either, while `list --fetch` goes on to the next setting or the only remote.
 
 **Which brief:** the newest, by the time in its ID. IDs now include microseconds. Older IDs
 without them still work, but if one falls in the same second as the newest, you choose. A copy

@@ -42,6 +42,15 @@ class Install(unittest.TestCase):
         self.install('--replace')
         self.assertTrue(all(link.resolve() == SKILL for link in self.links))
 
+    def test_uninstall_when_one_folder_links_to_the_other(self):
+        self.links[0].parent.mkdir(parents=True)
+        (self.home / '.claude').mkdir()
+        self.links[1].parent.symlink_to(self.links[0].parent)
+        self.install()
+        self.assertTrue(self.links[1].samefile(SKILL))
+        self.install('--uninstall')
+        self.assertFalse(os.path.lexists(self.links[0]))
+
     def test_real_folder_is_never_replaced(self):
         self.links[1].mkdir(parents=True)
         (self.links[1] / 'mine').write_text('keep')

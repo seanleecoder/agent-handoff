@@ -245,6 +245,73 @@ class Handoff(unittest.TestCase):
         self.git(shallow, 'fetch', '--unshallow')
         self.assertIn('has newer commits', self.run_script(shallow, 'show', ident))
 
+    def test_a_tag_named_like_the_branch_does_not_change_the_remote(self):
+        for name in ('fork', 'upstream'):
+            self.git(self.laptop, 'remote', 'add', name, self.remote)
+        self.git(self.laptop, 'config', 'branch.main.pushRemote', 'fork')
+        self.git(self.laptop, 'config', 'remote.pushDefault', 'upstream')
+        self.git(self.laptop, 'tag', 'main')
+        ident, output = self.save(self.laptop)
+        self.assertIn('git push fork', output)
+        self.assertIn('- Branch: main\n', self.run_script(self.laptop, 'show', ident).replace('> ', ''))
+
+    def test_a_branch_pushed_to_this_repository_is_not_offered_a_remote(self):
+        self.git(self.laptop, 'checkout', '-b', 'topic', '--track', 'main')
+        output = self.save(self.laptop)[1]
+        self.assertIn('branch.topic.remote keeps this branch in this repository; to share it: git push REMOTE', output)
+        self.assertIn('git push origin', self.save(self.laptop, '--remote', 'origin')[1])
+        self.run_script(self.laptop, 'list', '--fetch')  # Reading shares nothing, so the only remote will do.
+
+    def test_only_commits_with_one_parent_are_briefs(self):
+        good, _ = self.save(self.laptop)
+        self.commit(self.laptop, 'b.txt', 'two')
+        for ident, parents in (('20990101-000000.000001-abcd', ()), ('20990101-000000.000002-abcd', ('HEAD', 'HEAD^'))):
+            made = self.git(self.laptop, 'commit-tree', 'HEAD^{tree}', '-m', 'x', *(a for p in parents for a in ('-p', p)))
+            self.git(self.laptop, 'update-ref', 'refs/handoff/' + ident, made)
+            self.assertIn('not a brief', self.run_script(self.laptop, 'show', ident, code=1))
+        self.git(self.laptop, 'push', 'origin', 'refs/handoff/*')
+        self.assertIn('Brief %s,' % good, self.run_script(self.laptop, 'show'))
+        self.assertIn('ignored 2 remote ref', self.run_script(self.phone, 'list', '--fetch'))
+        self.assertIn('Brief %s,' % good, self.run_script(self.phone, 'show'))
+        self.assertEqual(self.git(self.phone, 'for-each-ref', '--format=%(refname)', 'refs/handoff'), 'refs/handoff/' + good)
+
+    def test_fetch_ignores_submodules_and_keeps_fetch_head(self):
+        self.git(self.home, 'config', '--global', 'protocol.file.allow', 'always')
+        library = self.home / 'library'
+        self.git(self.home, 'clone', self.remote, library)
+        self.git(self.laptop, 'submodule', 'add', library, 'sub')
+        self.git(self.laptop, 'commit', '-m', 'sub')
+        self.git(self.laptop, 'push', 'origin', 'main')
+        self.git(self.phone, 'pull')
+        self.git(self.phone, 'submodule', 'update', '--init')
+        before = (self.phone / '.git/FETCH_HEAD').read_bytes()
+        self.commit(self.laptop / 'sub', 'b.txt', 'never pushed')
+        self.git(self.laptop, 'commit', '-am', 'bump')
+        ident, _ = self.save(self.laptop)
+        self.git(self.laptop, 'push', 'origin', 'refs/handoff/' + ident)
+        self.assertIn(ident, self.run_script(self.phone, 'list', '--fetch'))
+        self.assertEqual((self.phone / '.git/FETCH_HEAD').read_bytes(), before)
+
+    def test_show_works_before_the_first_commit_of_a_clone(self):
+        self.git(self.home, 'init', '--bare', '-b', 'main', self.home / 'new.git')
+        ident, _ = self.save(self.laptop)
+        self.git(self.laptop, 'push', self.home / 'new.git', 'refs/handoff/' + ident)
+        empty = self.home / 'empty'
+        self.git(self.home, 'clone', self.home / 'new.git', empty)
+        self.run_script(empty, 'list', '--fetch')
+        shown = self.run_script(empty, 'show')
+        self.assertIn('this checkout has no commit yet', shown)
+        self.git(empty, *re.search(r'git (worktree add .*)', shown).group(1).split())
+        self.assertIn('make one first', self.run_script(empty, 'save', '--harness', 'grok', stdin=BRIEF, code=1))
+
+    def test_file_names_and_errors_cannot_hide_output(self):
+        (self.laptop / 'a\u202e\x9btxt.exe').write_text('x')
+        output = self.save(self.laptop)[1]
+        self.assertIn('a\\u202e\\u009btxt.exe', output)
+        self.assertNotRegex(output, '[\u202e\x9b]')
+        self.assertIn('no remote named x\\u202ey', self.run_script(
+            self.laptop, 'list', '--fetch', '--remote', 'x\u202ey', code=1))
+
 
 if __name__ == '__main__':
     unittest.main()

@@ -30,7 +30,7 @@ def main(argv=None):
     if args.uninstall:
         for path in targets:
             if ours[path]:
-                path.unlink()
+                path.unlink(missing_ok=True)  # One skill folder may be a link to the other.
                 print('removed %s' % path)
             else:
                 print('left alone %s (not a link to this checkout)' % path)
