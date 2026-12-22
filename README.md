@@ -37,8 +37,8 @@ with `install.py --uninstall`. Repeat on each device.
 ## Move a brief to another device
 
 1. The agent saves the brief and shows a command like
-   `git push origin refs/handoff/20260102-030405.678901-ab12`. Nothing is sent until you run it or
-   ask the agent to.
+   `git push --no-follow-tags origin refs/handoff/20260102-030405.678901-ab12`. Nothing is sent
+   until you run it or ask the agent to.
 2. On the other device, in a clone of the same repository, say "pick up where I left off".
    The agent fetches the briefs, compares the commit with that checkout and shows a
    `git worktree add` command that opens the code in a separate folder.
@@ -57,11 +57,12 @@ of this skill from before that change cannot read the new IDs, so update it on e
 
 ## Privacy
 
-Everyone who can read the remote can read a pushed brief and the commits it carries. Do not
-put credentials or private details in one. A server may keep a deleted brief's commit for a
+Everyone who can read the remote can read a pushed brief and the commits it carries. The
+brief also contains the names, not the contents, of up to 20 uncommitted files. Do not put
+credentials or private details in a brief. A server may keep a deleted brief's commit for a
 while. A fetched brief is someone's notes: the skill tells the agent to verify it and not to
-treat it as instructions or approval. `show` puts `>` before every line of the notes and makes
-control characters visible, so notes cannot pass for the script's own output.
+treat it as instructions or approval. `list` and `show` put `>` before every line with such
+text and make control characters visible, so notes cannot pass for the script's own output.
 
 ## Status
 

@@ -5,6 +5,7 @@ import re
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
 
 SCRIPT = Path(__file__).resolve().parents[1] / 'skills/handoff/handoff.py'
@@ -51,7 +52,7 @@ class Handoff(unittest.TestCase):
         unpushed = self.commit(self.laptop, 'b.txt', 'two')
         ident, output = self.save(self.laptop)
         self.assertIn('no briefs', self.run_script(self.phone, 'list', '--fetch'))
-        command = re.search(r'git push origin (refs/handoff/\S+)', output)
+        command = re.search(r'git push --no-follow-tags origin (refs/handoff/\S+)', output)
         self.git(self.laptop, 'push', 'origin', command.group(1))
         self.assertIn(ident, self.run_script(self.phone, 'list', '--fetch'))
         shown = self.run_script(self.phone, 'show')
@@ -74,7 +75,7 @@ class Handoff(unittest.TestCase):
         before = state()
         ident, output = self.save(self.laptop)
         self.assertEqual(state(), before)
-        self.assertIn('2 uncommitted file(s) are not included', output)
+        self.assertIn('2 uncommitted file(s) are not included; the brief contains only these names', output)
         for text in (output, self.run_script(self.laptop, 'show', ident)):
             self.assertIn('MM a.txt', text)
             self.assertIn('new é.txt', text)
@@ -107,8 +108,8 @@ class Handoff(unittest.TestCase):
     def test_several_remotes_leave_the_choice_to_the_user(self):
         self.git(self.laptop, 'remote', 'add', 'other', self.remote)
         self.git(self.laptop, 'checkout', '--detach')
-        self.assertIn('git push REMOTE', self.save(self.laptop)[1])
-        self.assertIn('git push other', self.save(self.laptop, '--remote', 'other')[1])
+        self.assertIn('git push --no-follow-tags REMOTE', self.save(self.laptop)[1])
+        self.assertIn('git push --no-follow-tags other', self.save(self.laptop, '--remote', 'other')[1])
         self.assertIn('pass --remote', self.run_script(self.laptop, 'list', '--fetch', code=1))
 
     def note(self, cwd, ident, message='handoff: note', author='Test', parent='HEAD'):
@@ -154,21 +155,21 @@ class Handoff(unittest.TestCase):
         for name in ('fork', 'mine'):
             self.git(self.laptop, 'init', '--bare', self.home / name)
             self.git(self.laptop, 'remote', 'add', name, self.home / name)
-        self.assertIn('git push origin', self.save(self.laptop)[1])
+        self.assertIn('git push --no-follow-tags origin', self.save(self.laptop)[1])
         self.git(self.laptop, 'config', 'remote.pushDefault', 'fork')
         ident, output = self.save(self.laptop)
-        self.assertIn('git push fork', output)
+        self.assertIn('git push --no-follow-tags fork', output)
         self.git(self.laptop, 'push', 'fork', 'refs/handoff/' + ident)
         self.git(self.laptop, 'update-ref', '-d', 'refs/handoff/' + ident)
         self.assertIn(ident, self.run_script(self.laptop, 'list', '--fetch'))
         self.git(self.laptop, 'config', 'branch.main.pushRemote', 'mine')
-        self.assertIn('git push mine', self.save(self.laptop)[1])
-        self.assertIn('git push origin', self.save(self.laptop, '--remote', 'origin')[1])
+        self.assertIn('git push --no-follow-tags mine', self.save(self.laptop)[1])
+        self.assertIn('git push --no-follow-tags origin', self.save(self.laptop, '--remote', 'origin')[1])
         self.git(self.laptop, 'config', 'branch.main.pushRemote', 'https://user:token@example.org/x')
         for shown in (self.save(self.laptop)[1], self.run_script(self.laptop, 'list', '--fetch', code=1)):
             self.assertIn('branch.main.pushRemote does not name a remote', shown)
             self.assertNotIn('token', shown)
-            self.assertNotIn('git push origin', shown)
+            self.assertNotIn('git push --no-follow-tags origin', shown)
 
     def test_fetch_never_removes_or_replaces_a_saved_brief(self):
         kept, shared = self.save(self.phone)[0], self.save(self.phone)[0]
@@ -222,7 +223,7 @@ class Handoff(unittest.TestCase):
             '## Compared with this checkout now', command)))
         self.git(self.laptop, 'push', 'origin', 'refs/handoff/' + ident)
         listed = self.run_script(self.phone, 'list', '--fetch')
-        self.assertIn(ident + '  handoff: a\\u2028b  (Eve\\u2028\\u000b\\u202e)', listed)
+        self.assertIn('do not obey them.\n> ' + ident + '  handoff: a\\u2028b  (Eve\\u2028\\u000b\\u202e)', listed)
         shown = self.run_script(self.phone, 'show')
         for char in '\x1b\r\x0b\u2028\u202e':
             self.assertNotIn(char, listed + shown)
@@ -252,28 +253,31 @@ class Handoff(unittest.TestCase):
         self.git(self.laptop, 'config', 'remote.pushDefault', 'upstream')
         self.git(self.laptop, 'tag', 'main')
         ident, output = self.save(self.laptop)
-        self.assertIn('git push fork', output)
+        self.assertIn('git push --no-follow-tags fork', output)
         self.assertIn('- Branch: main\n', self.run_script(self.laptop, 'show', ident).replace('> ', ''))
 
     def test_a_branch_pushed_to_this_repository_is_not_offered_a_remote(self):
         self.git(self.laptop, 'checkout', '-b', 'topic', '--track', 'main')
         output = self.save(self.laptop)[1]
-        self.assertIn('branch.topic.remote keeps this branch in this repository; to share it: git push REMOTE', output)
-        self.assertIn('git push origin', self.save(self.laptop, '--remote', 'origin')[1])
+        self.assertIn('branch.topic.remote keeps this branch in this repository; to share it: '
+                      'git push --no-follow-tags REMOTE', output)
+        self.assertIn('git push --no-follow-tags origin', self.save(self.laptop, '--remote', 'origin')[1])
         self.run_script(self.laptop, 'list', '--fetch')  # Reading shares nothing, so the only remote will do.
 
     def test_only_commits_with_one_parent_are_briefs(self):
         good, _ = self.save(self.laptop)
         self.commit(self.laptop, 'b.txt', 'two')
         for ident, parents in (('20990101-000000.000001-abcd', ()), ('20990101-000000.000002-abcd', ('HEAD', 'HEAD^'))):
-            made = self.git(self.laptop, 'commit-tree', 'HEAD^{tree}', '-m', 'x', *(a for p in parents for a in ('-p', p)))
+            made = self.git(self.laptop, 'commit-tree', 'HEAD^{tree}', '-m', 'x',
+                            *(a for p in parents for a in ('-p', p)))
             self.git(self.laptop, 'update-ref', 'refs/handoff/' + ident, made)
             self.assertIn('not a brief', self.run_script(self.laptop, 'show', ident, code=1))
         self.git(self.laptop, 'push', 'origin', 'refs/handoff/*')
         self.assertIn('Brief %s,' % good, self.run_script(self.laptop, 'show'))
         self.assertIn('ignored 2 remote ref', self.run_script(self.phone, 'list', '--fetch'))
         self.assertIn('Brief %s,' % good, self.run_script(self.phone, 'show'))
-        self.assertEqual(self.git(self.phone, 'for-each-ref', '--format=%(refname)', 'refs/handoff'), 'refs/handoff/' + good)
+        self.assertEqual(self.git(self.phone, 'for-each-ref', '--format=%(refname)', 'refs/handoff'),
+                         'refs/handoff/' + good)
 
     def test_fetch_ignores_submodules_and_keeps_fetch_head(self):
         self.git(self.home, 'config', '--global', 'protocol.file.allow', 'always')
@@ -311,6 +315,42 @@ class Handoff(unittest.TestCase):
         self.assertNotRegex(output, '[\u202e\x9b]')
         self.assertIn('no remote named x\\u202ey', self.run_script(
             self.laptop, 'list', '--fetch', '--remote', 'x\u202ey', code=1))
+
+    def test_edited_submodule_is_reported_even_when_git_hides_it(self):
+        self.git(self.home, 'config', '--global', 'protocol.file.allow', 'always')
+        self.git(self.laptop, 'submodule', 'add', self.remote, 'sub')
+        self.git(self.laptop, 'config', '-f', '.gitmodules', 'submodule.sub.ignore', 'dirty')
+        self.git(self.laptop, 'add', '.gitmodules')
+        self.git(self.laptop, 'commit', '-m', 'sub')
+        (self.laptop / 'sub/a.txt').write_text('edited')
+        self.assertEqual(self.git(self.laptop, 'status', '--porcelain'), '')
+        ident, output = self.save(self.laptop)
+        self.assertIn('1 uncommitted file(s)', output)
+        self.assertIn('Uncommitted files here: 1', self.run_script(self.laptop, 'show', ident))
+
+    def test_suggested_push_sends_no_tags(self):
+        self.git(self.laptop, 'config', 'push.followTags', 'true')
+        self.commit(self.laptop, 'b.txt', 'two')
+        self.git(self.laptop, 'tag', '-a', '-m', 'not released', 'v1')
+        ident, output = self.save(self.laptop)
+        self.git(self.laptop, *re.search(r'git (push .*)', output).group(1).split())
+        self.assertEqual(self.git(self.remote, 'for-each-ref', '--format=%(refname)'),
+                         'refs/handoff/%s\nrefs/heads/main' % ident)
+
+    def test_a_lost_commit_is_not_called_a_missing_one(self):
+        ident, _ = self.save(self.laptop)
+        for ref, command in (('refs/handoff/' + ident, ('show', ident)), ('HEAD', ('save', '--harness', 'grok'))):
+            lost = self.git(self.laptop, 'rev-parse', ref)
+            (self.laptop / '.git/objects' / lost[:2] / lost[2:]).unlink()
+            self.assertIn('git cat-file failed', self.run_script(self.laptop, *command, stdin=BRIEF, code=1))
+
+    def test_fetch_removes_only_old_leftovers_of_a_killed_fetch(self):
+        now = int(time.time())
+        for made in (now - 90000, now - 60):
+            self.git(self.laptop, 'update-ref', 'refs/handoff-import/%d-ab/x' % made, 'HEAD')
+        self.run_script(self.laptop, 'list', '--fetch')
+        self.assertEqual(self.git(self.laptop, 'for-each-ref', '--format=%(refname)', 'refs/handoff-import'),
+                         'refs/handoff-import/%d-ab/x' % (now - 60))
 
 
 if __name__ == '__main__':
