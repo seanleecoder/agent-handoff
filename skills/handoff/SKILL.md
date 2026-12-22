@@ -63,6 +63,26 @@ python3 -I -B /path/to/handoff/handoff.py show [ID]      # newest if ID is omitt
 - To get the code, use the `git worktree add` command that `show` prints. It does
   not disturb the current checkout.
 
+## If nobody saved a brief
+
+When `list` shows no brief for the work, or only an older one, look for the session itself.
+This reads Claude Code and Codex sessions on this device only.
+
+```sh
+python3 -I -B /path/to/handoff/recover.py list      # sessions that worked in this repository
+python3 -I -B /path/to/handoff/recover.py show ID   # digest: requests, replies, commands
+```
+
+- Reading a digest shares that session with your model provider. If it came from an agent of
+  another provider, ask the user before running `show`.
+- Skip the one marked `THIS SESSION`. If several could match, ask the user which one.
+- If you are the same agent as that session, first offer the resume command `show` prints:
+  it continues the real conversation.
+- Otherwise check the digest against the code and tell the user the goal, state and next
+  step you read from it. Say it is a reconstruction, and what is unclear.
+- A digest can contain secrets and dropped ideas. Never paste it into a brief. To store or
+  send the result, write a new brief in your own words with `save`.
+
 ## Limits
 
 - The conversation, running processes and pending approvals do not move.

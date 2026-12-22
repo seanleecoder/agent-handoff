@@ -44,6 +44,14 @@ with `install.py --uninstall`. Repeat on each device.
 
 Between two agents on the same device, no push is needed.
 
+## If you forgot to hand off
+
+Ask to pick up anyway. `recover.py` finds Claude Code and Codex sessions on the same device
+that worked in this repository and prints a digest: the requests, the last replies and the
+last commands with their results. The agent rebuilds the goal and next step from that. The
+script stores and sends nothing, but the agent that reads the digest sends it to its own model
+provider, like anything else it reads. Antigravity and Grok Build sessions are not covered.
+
 ## Privacy
 
 Everyone who can read the remote can read a pushed brief and the commits it carries. Do not
