@@ -27,6 +27,8 @@ jobs:
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0  # v7.1.0
         with:
           python-version: ${{ matrix.python }}
+      # Before Python 3.12, unittest passes when it finds no tests.
+      - run: python3 -B -c 'import sys, unittest; sys.exit(not unittest.defaultTestLoader.discover("tests").countTestCases())'
       - run: python3 -B -m unittest discover -s tests -v
 
   macos:
@@ -38,4 +40,5 @@ jobs:
           persist-credentials: false
       # The Python a Mac has without installing anything.
       - run: /usr/bin/python3 --version
+      - run: /usr/bin/python3 -B -c 'import sys, unittest; sys.exit(not unittest.defaultTestLoader.discover("tests").countTestCases())'
       - run: /usr/bin/python3 -B -m unittest discover -s tests -v

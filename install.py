@@ -30,7 +30,7 @@ def main(argv=None):
     if args.uninstall:
         for path in targets:
             if ours[path]:
-                path.unlink()
+                path.unlink(missing_ok=True)  # One skill folder may be a link to the other.
                 print('removed %s' % path)
             else:
                 print('left alone %s (not a link to this checkout)' % path)
@@ -38,7 +38,10 @@ def main(argv=None):
 
     problems = []
     for path in targets:
-        if path.is_symlink() and not ours[path] and not args.replace:
+        above = next(folder for folder in path.parents if os.path.lexists(folder))
+        if not above.is_dir():
+            problems.append('%s is not a folder; repair or remove it first' % above)
+        elif path.is_symlink() and not ours[path] and not args.replace:
             problems.append('%s links to %s; use --replace to repoint it' % (path, os.readlink(path)))
         elif not path.is_symlink() and path.exists():
             problems.append('%s is a real file or folder; move it away first' % path)

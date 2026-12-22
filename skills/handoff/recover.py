@@ -15,7 +15,7 @@ import sys
 import time
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))  # python3 -I leaves it out
-from handoff import Problem, git, head, out, uncommitted  # noqa: E402
+from handoff import Problem, commit_at, git, out, uncommitted  # noqa: E402
 
 # Text the harness puts in a user message; not something the user said.
 INJECTED = re.compile(r'\s*(# AGENTS\.md|<(environment_context|user_instructions|user_action|task-notification|'
@@ -219,8 +219,9 @@ def show(args):
         '- %s: `%s`' % (result, ' '.join(clean(command, 200).split())) for command, result in session.commands[-12:])]
         if session.commands else [])
     print('\n## This checkout now\n')
-    print('- Commit: %s\n- Uncommitted files: %d' % (head(), len(uncommitted())))
-    if session.last:
+    here = commit_at('HEAD')
+    print('- Commit: %s\n- Uncommitted files: %d' % (here or 'none yet', len(uncommitted())))
+    if here and session.last:
         later = out('log', '--oneline', '--since=' + session.last, 'HEAD').splitlines()
         print('- Commits here since the session was last active: %d' % len(later))
         print('\n'.join('  - ' + line for line in later[:10]))
