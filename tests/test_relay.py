@@ -193,6 +193,10 @@ class Relay(unittest.TestCase):
         links = [json.loads(path.read_text())['payload']['history_base']['thread_id'] for path in placed[1:]]
         self.assertEqual(links, [new, fresh[0]])
         self.assertNotIn(CODEX_ID, ''.join(path.read_text() for path in placed))
+        wrong = first.with_name(first.name.replace('rollout-', 'old-'))
+        first.rename(wrong)
+        self.assertIn('Move these back first: %s\n' % wrong, self.pack('codex', code=1))
+        wrong.rename(first)
         paths[1].rename(self.root / 'away')
         self.assertIn('builds on another one, which would be missing: ' + parts[0], self.pack('codex', code=1))
         (self.root / 'away').rename(paths[1])
@@ -223,7 +227,13 @@ class Relay(unittest.TestCase):
         # Each device decides for itself.
         self.assertIn('switched off', self.relay(self.phone, 'unpack', pack, code=1))
         self.relay(self.phone, 'scope', 'work', 'on')
+        # They have to agree, in both directions, also when both scopes are on.
+        self.relay(self.phone, 'allow', '--scope', 'personal')
+        self.assertIn('made as work, but', self.relay(self.phone, 'unpack', pack, code=1))
+        self.relay(self.phone, 'allow', '--scope', 'work')
         self.relay(self.phone, 'unpack', pack)
+        self.relay(self.mac, 'allow', '--scope', 'personal')
+        self.assertIn('made as personal, but', self.relay(self.phone, 'unpack', self.pack(), code=1))
         self.relay(self.mac, 'deny')
         self.assertIn('is not allowed', self.pack(code=1))
 
@@ -237,11 +247,12 @@ class Relay(unittest.TestCase):
                      json.dumps(dict(good, forges=['a/b'])), json.dumps(dict(good, forges='a'))):
             path.write_text(text)
             self.assertRegex(self.pack(code=1), 'cannot read|unexpected shape')
-        # Names from before ports were kept could mean another server.
-        path.write_text(json.dumps(dict(good, format=1)))
-        self.assertIn('move it away as a backup', self.pack(code=1))
-        self.assertIn('move it away as a backup', self.relay(self.mac, 'allow', '--scope', 'personal', code=1))
-        self.assertEqual(json.loads(path.read_text()), dict(good, format=1))
+        # Names from before could stand for several repositories.
+        for old in (1, 2):
+            path.write_text(json.dumps(dict(good, format=old)))
+            self.assertIn('move it away as a backup', self.pack(code=1))
+            self.assertIn('move it away as a backup', self.relay(self.mac, 'allow', '--scope', 'personal', code=1))
+            self.assertEqual(json.loads(path.read_text()), dict(good, format=old))
 
     def test_secret_looking_files_stop_the_pack(self):
         self.allowed()
@@ -289,8 +300,12 @@ class Relay(unittest.TestCase):
                 ('path', edit(escape), 'should not have'),
                 ('repo', edit(lambda manifest: manifest.update(repo='github.com/some/other')), 'this pack is for'),
                 ('base', edit(lambda manifest: manifest.update(base='0' * 40)), 'does not match its manifest'),
-                ('format', edit(lambda manifest: manifest.update(format=3)), 'not a pack this version'),
-                ('old', edit(lambda manifest: manifest.update(format=1)), 'pack the work again'),
+                ('format', edit(lambda manifest: manifest.update(format=4)), 'not a pack this version'),
+                ('old', edit(lambda manifest: manifest.update(format=2)), 'pack the work again'),
+                ('older', edit(lambda manifest: manifest.update(format=1)), 'pack the work again'),
+                ('no scope', edit(lambda manifest: manifest.pop('scope')), 'not a readable pack'),
+                ('odd scope', edit(lambda manifest: manifest.update(scope='other')), 'not a pack this version'),
+                ('bundle', lambda pack: (pack / 'code.bundle').open('ab').write(b'x'), 'damaged: code.bundle'),
                 ('unsaved', edit(lambda manifest: manifest.pop('saved')), 'not a readable pack'),
                 ('time', edit(lambda manifest: manifest.update(saved='2026-1-2T03:04:05Z')), 'not a pack this version'),
                 ('branch', edit(lambda manifest: manifest.update(branch=None)), 'not a pack this version'),
@@ -362,13 +377,16 @@ class Relay(unittest.TestCase):
                 ('ssh://host/~bob/notes', 'alice@host:~bob/notes', 'ssh://host/~bob/notes'),
                 ('ssh://host/notes', 'host:/notes', 'ssh://alice@host/notes'),
                 ('ssh://host//~/notes', 'ssh://host//~/notes'),
-                ('ssh://git.example.org:2222/srv/tool', 'box:/srv/tool.git', 'ssh://me@git.example.org:2222/srv/tool',
+                ('ssh://git.example.org:2222/srv/tool.git', 'box:/srv/tool.git'),
+                ('ssh://git.example.org:2222/srv/tool', 'box:/srv/tool/', 'ssh://me@git.example.org:2222/srv/tool',
                  '[me@git.example.org:2222]:/srv/tool'),
                 ('ssh://git.example.org:2223/srv/tool', 'ssh://git.example.org:2223/srv/tool'),
                 ('ssh://git.example.org/srv/tool', 'me@git.example.org:/srv/tool'),
                 ('box:22/me/tool', 'https://box:22/me/tool'),
                 ('ssh://[::1]:2222/tool', 'ssh://me@[::1]:2222/tool'), ('ssh://me@[::1]/~/tool', 'me@[::1]:tool'),
-                ('file:/srv/a@b:c/tool', '/srv/a@b:c/tool.git', 'file:///srv/a@b:c/tool')):
+                ('file:/srv/a@b:c/tool', '/srv/a@b:c/tool', 'file:///srv/a@b:c/tool/'),
+                ('file:/srv/a@b:c/tool.git', '/srv/a@b:c/tool.git', 'file:///srv/a@b:c/tool.git/'),
+                ('git.example.org/tool.git', 'https://git.example.org/tool.git/')):
             for url in urls:
                 with self.subTest(url=url):
                     self.assertEqual(name(url), expected)
@@ -394,7 +412,7 @@ class Relay(unittest.TestCase):
             self.git(self.mac, name + '/app', 'remote', 'set-url', 'origin', '../origin.git')
             (self.mac / name / 'app/sub').mkdir()
         shown = self.relay(self.mac, 'allow', '--scope', 'personal', cwd='one/app/sub')
-        self.assertEqual(shown, 'file:%s: personal (on)\n' % (self.mac / 'one/origin'))
+        self.assertEqual(shown, 'file:%s: personal (on)\n' % (self.mac / 'one/origin.git'))
         path = self.session()
         for name, code in (('two', 1), ('one', 0)):
             path.write_text(json.dumps({'cwd': str(self.mac / name / 'app')}) + '\n')
@@ -463,8 +481,14 @@ class Relay(unittest.TestCase):
         moved = self.commit(self.mac, library, code='2')
         self.git(self.mac, 'repo/lib', 'fetch', '-q')
         self.git(self.mac, 'repo/lib', 'checkout', '-q', moved)
-        self.git(self.mac, 'repo', 'commit', '-q', '-a', '-m', 'move lib')
-        pack = self.pack()
+        self.git(self.mac, 'repo', 'add', 'lib')
+        self.git(self.mac, 'repo', 'config', 'submodule.lib.ignore', 'all')
+        self.assertIn('changed submodules or nested repositories cannot be packed: lib', self.pack(code=1))
+        self.git(self.mac, 'repo', 'commit', '-q', '-m', 'move lib')
+        self.assertIn('which are not in the pack. Push them from the submodules, or the other device cannot get '
+                      'them: lib\n', self.pack(notes=True)[1])
+        pack, notes = self.pack(notes=True, args=['--full-history'])
+        self.assertIn('cannot get them: lib\n', notes)
         for key, value in (('protocol.file.allow', 'always'), ('fetch.recurseSubmodules', 'true'),
                            ('submodule.recurse', 'true')):
             self.git(self.phone, 'repo', 'config', key, value)
@@ -760,9 +784,172 @@ class Relay(unittest.TestCase):
         for ref, gone in (('refs/heads/main', False), ('refs/relay/mine', True)):
             pack, record = self.pack(), {'git': str(self.mac / 'repo/.git'), 'ref': ref, 'partial': None}
             (running / 'x.json').write_text(json.dumps(record))
-            self.assertEqual('could not be removed' in self.unpack(pack, home=self.mac)[2], not gone)
+            self.assertEqual('was not completely removed' in self.unpack(pack, home=self.mac)[2], not gone)
             self.assertEqual((running / 'x.json').exists(), not gone)
             self.assertEqual(self.git(self.mac, 'repo', 'for-each-ref', ref) == '', gone)
+        # This record does not say which folder it means, so that nothing is there proves nothing.
+        (running / 'x.json').write_text(json.dumps(record))
+        self.assertIn('did not note which folder', self.pack(notes=True)[1])
+        self.assertTrue((running / 'x.json').exists())
+
+    def test_pack_does_not_land_in_any_checkout(self):
+        self.allowed()
+        path, repo, linked = self.session(), self.mac / 'repo', self.mac / 'linked one'
+        self.git(self.mac, 'repo', 'worktree', 'add', '-q', '--detach', linked)
+        (self.root / 'link').symlink_to(repo)
+        for cwd in (repo, linked):
+            path.write_text(json.dumps({'cwd': str(cwd)}) + '\n')
+            for place in (repo / 'x', linked / 'x/y', linked, repo / '.git/x', self.root / 'link/x'):
+                with self.subTest(cwd=cwd.name, place=place):
+                    self.packs = place
+                    self.assertIn('choose a folder outside', self.pack(cwd=cwd, code=1))
+                    self.assertFalse((repo / 'x').exists() or (linked / 'x').exists() or (repo / '.git/x').exists())
+            self.packs = self.mac / 'linked one else'
+            self.pack(cwd=cwd)
+        self.git(self.mac, '.', 'clone', '-q', '--separate-git-dir', self.mac / 'apart', self.root / 'origin.git',
+                 'three')
+        path.write_text(json.dumps({'cwd': str(self.mac / 'three')}) + '\n')
+        self.packs = self.mac / 'apart/x'
+        self.assertIn('choose a folder outside', self.pack(cwd='three', code=1))
+        self.packs = self.mac / 'packs'
+        path.write_text(json.dumps({'cwd': str(linked)}) + '\n')
+        self.git(self.mac, 'repo', 'worktree', 'add', '-q', '--detach', self.mac / 'two\nbare')
+        self.assertIn('cannot read the list of worktrees', self.pack(cwd=linked, code=1))
+
+    def test_two_runs_with_the_same_pack(self):
+        self.allowed()
+        self.session()
+        pack, flag, go = self.pack(), self.root / 'flag', self.root / 'go'
+        path = self.shim('case "$*" in *" update-ref refs/heads/"*) : > "%s"\n'
+                         'while [ ! -e "%s" ]; do sleep 0.05; done;; esac' % (flag, go))
+
+        def made():
+            return [self.git(self.phone, 'repo', *args) for args in (
+                ['worktree', 'list'], ['branch', '-v'], ['status', '--porcelain'])]
+        slow = subprocess.Popen([sys.executable, '-I', '-B', str(SCRIPT), 'unpack', str(pack)], cwd=self.phone / 'repo',
+                                env=dict(self.env(self.phone), PATH=path), stdout=subprocess.DEVNULL,
+                                stderr=subprocess.PIPE, encoding='utf-8')
+        try:
+            end = time.monotonic() + 30
+            while not flag.exists() and time.monotonic() < end:
+                time.sleep(0.05)
+            self.assertTrue(flag.exists())
+            worktree, new, _ = self.unpack(pack)
+            (worktree / 'edited').write_text('work of the first')
+            before = made()
+        finally:
+            go.write_text('')
+            error = slow.communicate(timeout=30)[1]
+        self.assertEqual((slow.returncode, 'already unpacked' in error), (1, True), error)
+        self.assertEqual(made(), before)
+        self.assertEqual(self.git(self.phone, 'repo', 'for-each-ref', 'refs/relay'), '')
+        self.assertEqual((worktree / 'edited').read_text(), 'work of the first')
+        self.assertEqual(len(list(self.phone.glob('.claude/projects/*/%s.jsonl' % new))), 1)
+
+    def test_worktree_that_was_stopped_halfway(self):
+        self.allowed()
+        self.session()
+        pack, before = self.pack(), self.state(self.phone)
+        half = ('case "$*" in *" worktree add "*) "%s" "$@"\ncd "%s" || exit\nprintf %%s > locked\n%%s\nexit 9;; esac'
+                % (shutil.which('git'), self.phone / 'repo/.git/worktrees' / ('repo-relay-' + pack.name)))
+        for reason, more in (('initializing', ':'), ('initializing', 'echo %s > HEAD' % ('0' * 40))):
+            error = self.relay(self.phone, 'unpack', pack, code=1, PATH=self.shim(half % (reason, more)))
+            self.assertNotIn('Cleaning up failed', error)
+            self.assertEqual(self.state(self.phone), before)
+        # Locks and branches of others stay.
+        for reason, more, message in (
+                ('mine', ':', 'was locked meanwhile'),
+                ('initializing', 'echo ref: refs/heads/main > HEAD', 'is not from this run')):
+            error = self.relay(self.phone, 'unpack', pack, code=1, PATH=self.shim(half % (reason, more)))
+            self.assertIn(message, error)
+            self.assertIn('--force is needed twice', error)
+            worktree = self.phone / ('repo-relay-' + pack.name)
+            self.assertTrue((worktree / 'edited').exists())
+            self.git(self.phone, 'repo', 'worktree', 'remove', '--force', '--force', worktree)
+            self.git(self.phone, 'repo', 'branch', '-q', '-D', 'relay-' + pack.name)
+        self.unpack(pack)
+
+    def test_leftovers_on_storage_that_is_away(self):
+        self.allowed()
+        self.session()
+        self.packs.mkdir()
+        card, away, other = self.packs, self.root / 'away', self.root / 'other'
+        path = self.shim('case "$*" in *" bundle create "*) mv "%s" "%s"; mkdir "%s"; exit 9;; esac'
+                         % (card, away, card))
+        self.pack(code=1, PATH=path)  # The card was changed for an empty one.
+        running = self.mac / '.local/state/agent-relay/running'
+        record, = running.iterdir()
+
+        def left():
+            self.packs = other
+            notes = self.pack(notes=True)[1]
+            self.assertEqual('was not completely removed' in notes, record.exists())
+            self.assertEqual(str(record) in notes, record.exists())
+            return record.exists(), len(list(self.root.glob('*/.partial-*/session/main.jsonl')))
+        self.assertEqual(left(), (True, 1))
+        card.rmdir()
+        self.assertEqual(left(), (True, 1))
+        away.rename(card)
+        card.chmod(0)
+        try:
+            state = self.pack(notes=True)[1], record.exists()
+        finally:
+            card.chmod(0o700)
+        self.assertEqual(('was not completely removed' in state[0], state[1]), (True, True))
+        self.assertEqual(left(), (False, 0))
+
+    def test_changes_that_git_was_told_to_overlook_are_named(self):
+        self.allowed()
+        self.session()
+        repo = self.mac / 'repo'
+        for name, mark in (('edited', '--assume-unchanged'), ('gone', '--skip-worktree'),
+                           ('staged', '--skip-worktree')):
+            self.git(self.mac, 'repo', 'update-index', mark, name)
+        self.assertNotIn('told to overlook', self.pack(notes=True)[1])
+        (repo / 'edited').write_text('hidden')
+        (repo / 'gone').unlink()
+        before = self.git(self.mac, 'repo', 'ls-files', '-v'), (repo / '.git/index').read_bytes()
+        warning = '(assume-unchanged or skip-worktree): %s\n'
+        self.assertIn(warning % 'edited, gone', self.pack(notes=True)[1])
+        self.assertEqual((self.git(self.mac, 'repo', 'ls-files', '-v'), (repo / '.git/index').read_bytes()), before)
+        # A sparse checkout leaves files out on purpose.
+        self.git(self.mac, 'repo', 'config', 'core.sparseCheckout', 'true')
+        self.assertIn(warning % 'edited', self.pack(notes=True)[1])
+
+    def test_claude_finds_the_session_at_unusual_paths(self):
+        self.allowed()
+        self.session()
+        pack = self.pack()
+        self.git(self.phone, '.', 'clone', '-q', self.root / 'origin.git', 'a\U0001f600é_b')
+        self.relay(self.phone, 'unpack', pack, cwd='a\U0001f600é_b')
+        found, = (self.phone / '.claude/projects').iterdir()
+        self.assertTrue(found.name.endswith('-phone-a----b-relay-' + pack.name), found.name)
+        room = 200 - len('%s/-relay-%s' % (self.phone, pack.name))
+        for size, code in ((room + 1, 1), (room, 0)):
+            self.git(self.phone, '.', 'clone', '-q', self.root / 'origin.git', 'x' * size)
+            output = self.relay(self.phone, 'unpack', pack, cwd='x' * size, code=code)
+            self.assertEqual('clone with a shorter path' in output, bool(code))
+            self.assertEqual(self.git(self.phone, 'x' * size, 'branch', '--list', 'relay-*') == '', bool(code))
+
+    def test_large_files_are_not_read_as_a_whole(self):
+        script = '''
+import hashlib, sys, tracemalloc
+sys.path.insert(0, sys.argv[1])
+import relay
+for size in (0, 1, 1 << 20, (30 << 20) + 7):
+    data = b'0123456789abcdef' * (size // 16) + b'x' * (size % 16)
+    with open(sys.argv[2], 'wb') as stream:
+        stream.write(data)
+    expected = hashlib.sha256(data).hexdigest()
+    del data
+    tracemalloc.start()
+    assert relay.digest(sys.argv[2]) == expected
+    print(tracemalloc.get_traced_memory()[1] < 4 << 20)
+    tracemalloc.stop()
+'''
+        done = subprocess.run([sys.executable, '-I', '-B', '-c', script, SCRIPT.parent, self.root / 'big'],
+                              capture_output=True, encoding='utf-8', timeout=60)
+        self.assertEqual(done.stdout, 'True\n' * 4, done.stderr)
 
 
 if __name__ == '__main__':
