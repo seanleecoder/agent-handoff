@@ -82,6 +82,8 @@ python3 -B relay/relay.py pack --harness claude --session ID --to ~/packs
 python3 -B relay/relay.py unpack ~/packs/PACK         # on the other device, in a clone
 ```
 
+`relay.py` needs Git 2.31 or later.
+
 - **There is no transport yet.** Nothing here uses the network; a pack is a private folder.
   Your own Git hooks and filters still run, and the script cannot see what they do.
 - Unpacking makes a new worktree and gives the session copy a new ID. The original session and
@@ -89,6 +91,8 @@ python3 -B relay/relay.py unpack ~/packs/PACK         # on the other device, in 
 - Staged changes arrive staged, all others unstaged. Ignored files stay behind.
 - Codex keeps a long session in several files. All of them are packed, and it is an error if one
   is missing or incomplete, or if the session continues another one.
+- From the folder of a Claude Code session, the subagents and all saved tool results are packed.
+  `pack` names whatever else is in there and stays behind.
 - The session must have worked only in this checkout, because a pack holds the whole
   conversation. One that also worked elsewhere is refused, even if that repository is allowed.
   A session that came with a pack can be packed again: `unpack` notes in
@@ -98,19 +102,25 @@ python3 -B relay/relay.py unpack ~/packs/PACK         # on the other device, in 
 **What may be packed.** Only repositories you allow, each as `personal` or `work`. The `work` scope
 is off until you run `relay.py scope work on` on that device. A repository is known by the address
 of its remote: `origin`, else the only one, else the one you name with `--remote`. `allow` prints
-that name. If you use an SSH alias from `~/.ssh/config`, add it by hand to
-`~/.config/agent-relay/repos.json`, so that both devices use the same name:
+that name. On GitHub, GitLab.com, Bitbucket, Codeberg and SourceHut it is the same for HTTPS and
+SSH. Add two things by hand to `~/.config/agent-relay/repos.json`, so that both devices use the
+same name: under `hosts` your SSH aliases from `~/.ssh/config`, and under `forges` your own
+servers that work like GitHub, for example a company's GitLab:
 
 ```json
-"hosts": {"github-work": "github.com", "box": "git.example.org:2222"}
+"hosts": {"github-work": "github.com", "box": "git.example.org:2222"},
+"forges": ["gitlab.example.org"]
 ```
+
+On any other SSH server, `alice@host:notes`, `bob@host:notes` and `host:/notes` are different
+repositories, and each needs its own `allow`.
 
 **Commits.** A pack has the commits that this clone does not know from the remote. If the other
 device cannot fetch the rest, for example because a branch was deleted, use
 `pack --full-history`. That pack is larger and shows the whole history to whoever gets it.
 
 **What stops a pack.** An unfinished merge, rebase, cherry-pick or revert; submodules with changes;
-Git LFS files that are new, changed or not pushed; partial clones, and shallow ones that lack
+Git LFS files whose content is not known to be pushed; partial clones, and shallow ones that lack
 needed history; and uncommitted files whose names look like secrets. If such a file is already
 committed, you get a warning. File contents and the transcript are not scanned, so treat a pack
 as private. For LFS files that are already pushed, the other device gets pointers: run
@@ -120,6 +130,12 @@ as private. For LFS files that are already pushed, the other device gets pointer
 the worktree `NAME-relay-PACK` and the branch `relay-PACK`, and remove them with
 `git worktree remove --force` and `git branch -D`. A copy of the session can stay behind too; it
 does no harm. Submodules are refused: unpack in a separate clone.
+
+**If a run is killed,** two more things can stay behind until the next `pack` or `unpack` on that
+device removes them. A Git ref below `refs/relay/` holds the unfinished work, and
+`git push --mirror` would publish it. While packing, a hidden folder `.partial-…` beside your
+packs holds the conversation. To remove them yourself, use `git update-ref -d REF` and delete the
+folder. The files in `~/.local/state/agent-relay/running` name both.
 
 ## Privacy
 
@@ -139,7 +155,8 @@ real GitHub and GitLab servers is not tested either.
 
 `relay.py` was tested on Termux: Claude Code and Codex sessions were packed in one clone, unpacked
 in another and resumed, with an earlier version. With this version, Codex resumed an unpacked
-copy of a real session offline. Not tested: two real devices, a real Git LFS server.
+copy of a real session offline. Its tests also pass with Git 2.31.0, the oldest version it accepts.
+Not tested: two real devices, a real Git LFS server.
 
 ## Tests
 

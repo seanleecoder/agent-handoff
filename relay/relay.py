@@ -11,9 +11,12 @@ There is no transport: nothing here uses the network. Moving a pack is a separat
 that each scope can be given its own rules for. Standard library only, Python 3.9+.
 """
 import argparse
+import contextlib
 import datetime
+import fcntl
 import fnmatch
 import hashlib
+import io
 import json
 import os
 from pathlib import Path
@@ -39,15 +42,19 @@ PACK = re.compile(r'[0-9]{8}-[0-9]{6}-[0-9a-f]{4}')
 UUID = re.compile(r'[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}')
 SHA = re.compile(r'[0-9a-f]{40}([0-9a-f]{24})?')
 # The only files taken from the folder beside a Claude Code transcript.
-BESIDE = ('subagents/*.jsonl', 'subagents/*.json', 'tool-results/*.txt')
-SECRET = ('.env', '.env.*', '*.env', '*.pem', '*.key', '*.p12', '*.pfx', '*.jks', '*.keystore', 'id_rsa*', 'id_dsa*',
-          'id_ecdsa*', 'id_ed25519*', '.netrc', '.npmrc', '.pypirc', '.git-credentials', 'credentials', 'credentials.*',
-          'secrets.*', 'auth.json', '*.tfvars', '*.kdbx')
+BESIDE = ('subagents/*.jsonl', 'subagents/*.json', 'tool-results/*')
+RESULTS = 'session/beside/tool-results/'  # Can be anything, also binary: never read or changed.
+SECRET = ('.env', '.envrc', '.env.*', '*.env', '*.pem', '*.key', '*.p12', '*.pfx', '*.jks', '*.keystore', 'id_rsa*',
+          'id_dsa*', 'id_ecdsa*', 'id_ed25519*', '.netrc', '.npmrc', '.pypirc', '.git-credentials', 'credentials',
+          'credentials.*', 'secrets.*', 'auth.json', '*.tfvars', '*.kdbx')
 PORTS = {'http': '80', 'https': '443', 'ssh': '22', 'git+ssh': '22', 'ssh+git': '22', 'git': '9418'}
 HOST = r'(\[[0-9A-Fa-f:.%]+\]|[^/:@\[\]\s]+)(?::([0-9]+))?'
+# Servers where a path is the same repository for every login, over HTTPS and SSH. "forges" in the rules adds more.
+FORGES = ('github.com', 'gitlab.com', 'bitbucket.org', 'codeberg.org', 'git.sr.ht')
 LFS = (b'version https://git-lfs.github.com/spec/', b'version https://hawser.github.com/spec/')
 STRING = re.compile(rb'"[^"\\]*(?:\\.[^"\\]*)*"')
 HARMLESS = ('*.example', '*.sample', '*.template', '*.pub')
+LOCKS = []  # Of this run. Git gets them too, so a Git process that outlives this one still counts as running.
 
 
 def raw(*args, index=None, ok=(0,), cwd=None, stdin=None):
@@ -55,7 +62,8 @@ def raw(*args, index=None, ok=(0,), cwd=None, stdin=None):
     env = dict(os.environ, **({'GIT_INDEX_FILE': str(index)} if index else {}))
     done = subprocess.run(['git', '--no-optional-locks', '-c', 'core.quotePath=false', '-c', 'submodule.recurse=false',
                            '-c', 'fetch.recurseSubmodules=false', *map(str, args)], env=env, cwd=cwd,
-                          input=(stdin or '').encode('utf-8', 'surrogateescape'), capture_output=True)
+                          input=(stdin or '').encode('utf-8', 'surrogateescape'), capture_output=True,
+                          pass_fds=[lock.fileno() for lock in LOCKS])
     if done.returncode not in ok:
         raise Problem('git %s failed (exit %d): %s'
                       % (args[0], done.returncode, done.stderr.decode('utf-8', 'replace').strip()))
@@ -69,6 +77,10 @@ def git(*args, **options):
 def isolate():
     """Variables that point Git at another repository, index or object store would redirect every command here."""
     plain = {name: value for name, value in os.environ.items() if not name.startswith('GIT_')}
+    shown = subprocess.run(['git', '--version'], env=plain, capture_output=True, encoding='utf-8').stdout.strip()
+    version = re.match(r'git version ([0-9]+)\.([0-9]+)', shown)
+    if not version or (int(version[1]), int(version[2])) < (2, 31):  # The first with "git bundle create --stdin".
+        raise Problem('Git 2.31 or later is needed; this is: %s' % (shown or 'unknown'))
     done = subprocess.run(['git', 'rev-parse', '--local-env-vars'], env=plain, capture_output=True, encoding='utf-8')
     if done.returncode:
         raise Problem('git rev-parse --local-env-vars failed: ' + done.stderr.strip())
@@ -82,7 +94,7 @@ def isolate():
 
 
 def some(paths):
-    paths = sorted(paths)
+    paths = [visible(path) for path in sorted(paths)]
     return ', '.join(paths[:20]) + (' and %d more' % (len(paths) - 20) if len(paths) > 20 else '')
 
 
@@ -98,7 +110,7 @@ def load():
     try:
         value = json.loads(path.read_text(encoding='utf-8'))
     except FileNotFoundError:
-        return {'format': RULES, 'scopes': {'personal': True, 'work': False}, 'repos': {}, 'hosts': {}}
+        return {'format': RULES, 'scopes': {'personal': True, 'work': False}, 'repos': {}, 'hosts': {}, 'forges': []}
     except (ValueError, RecursionError) as error:
         raise Problem('cannot read %s: %s' % (path, error))
     if isinstance(value, dict) and value.get('format') == 1:
@@ -110,7 +122,9 @@ def load():
             or set(value['scopes']) != set(SCOPES)
             or not all(isinstance(on, bool) for on in value['scopes'].values())
             or not all(scope in SCOPES for scope in value['repos'].values())
-            or not all(isinstance(host, str) and re.fullmatch(HOST, host) for host in value['hosts'].values())):
+            or not isinstance(value.setdefault('forges', []), list)
+            or not all(isinstance(host, str) and re.fullmatch(HOST, host)
+                       for host in [*value['hosts'].values(), *value['forges']])):
         raise Problem('%s has an unexpected shape; nothing is allowed until it is fixed' % path)
     return value
 
@@ -125,31 +139,42 @@ def store(value):
     os.replace(temporary, path)
 
 
-def identity(url, hosts):
-    """The same repository gets the same name on every device; logins in the URL are dropped.
+def identity(url, rules):
+    """The same repository gets the same name on every device, and no two repositories share one.
 
     The hosts are this device's own names for SSH servers. They are looked up once, exactly as written.
     """
-    standard = re.fullmatch(r'([a-z+]+)://(?:[^/]*@)?%s/(.*)' % HOST.replace('[0-9]+', '[0-9]*'), url)
+    standard = re.fullmatch(r'([a-z+]+)://(?:([^/]*)@)?%s/(.*)' % HOST.replace('[0-9]+', '[0-9]*'), url)
     short = None if '://' in url else (
-        re.fullmatch(r'(?:[^/:\[]*@)?(\[[^/\]]+\]|[^/:@\[\]]+):(?!:)(.+)', url))
+        re.fullmatch(r'(?:([^/:\[]*)@)?(\[[^/\]]+\]|[^/:@\[\]]+):(?!:)(.+)', url))
     if standard and standard[1] in PORTS:
-        scheme, host, port, path = standard.groups()
+        scheme, login, host, port, path = standard.groups()
+        path = '/' + path
     elif short:
-        scheme, port, (host, path) = 'ssh', None, short.groups()
-        host = re.sub(r'^\[[^\]]*@', '[', host)
-        inside = re.fullmatch(r'\[([^\]:]+)(?::([0-9]+))?\]', host)  # [login@host:port]:path
+        scheme, port, (login, host, path) = 'ssh', None, short.groups()
+        inside = re.fullmatch(r'\[(?:([^\]]*)@)?([^\]:@]+)(?::([0-9]+))?\]', host)  # [login@host:port]:path
         if inside:
-            host, port = inside.groups()
+            login, host, port = inside[1] or login, inside[2], inside[3]
     elif url.startswith('file://') or not re.match(r'[A-Za-z][A-Za-z0-9+.-]*:(//|:)', url):
-        return re.sub(r'(\.git)?/*$', '', 'file:' + re.sub('^file://', '', url))
+        local = re.sub('^file://', '', url)
+        if not url.startswith('file://') and not os.path.isabs(url):
+            # Git starts at the top of the checkout. In a bare repository there is none, and this fails.
+            local = os.path.realpath(os.path.join(git('rev-parse', '--show-toplevel').rstrip('\n'), url))
+        return re.sub(r'(\.git)?/*$', '', 'file:' + local)
     else:
         raise Problem('this kind of remote URL is not supported')  # Not shown: it can hold a login.
-    known = hosts.get(host + (':' + port if port else '')) if PORTS[scheme] == '22' else None
+    ssh = PORTS[scheme] == '22'
+    known = rules['hosts'].get(host + (':' + port if port else '')) if ssh else None
     if known:
         host, port = re.fullmatch(HOST, known).groups()
-    port = '' if not port or port == PORTS[scheme] else ':' + port
-    return '%s%s/%s' % (host.lower(), port, re.sub(r'(\.git)?/*$', '', path.lstrip('/')))
+    host = host.lower() + ('' if not port or port == PORTS[scheme] else ':' + port)
+    path = re.sub(r'(\.git)?/*$', '', path)
+    if not ssh or host in FORGES or host in map(str.lower, rules['forges']):
+        return '%s/%s' % (host, path.lstrip('/'))
+    # Elsewhere, "host:x" is in the home folder of the login, and "host:/x" is not. Git takes "/~" for "~".
+    path = path[1:] if path.startswith('/~') else path if path[:1] in ('/', '~') else '~/' + path
+    owner = login.split(':')[0] + '@' if login and re.match('~(/|$)', path) else ''  # Never the password.
+    return 'ssh://%s%s%s%s' % (owner, host, '' if path.startswith('/') else '/', path)
 
 
 def this_repo(asked=None):
@@ -160,7 +185,7 @@ def this_repo(asked=None):
     remote = asked or ('origin' if 'origin' in remotes else remotes[0] if len(remotes) == 1 else None)
     if not remote:
         raise Problem('no single remote identifies this repository; pass --remote NAME')
-    return identity(git('remote', 'get-url', remote).rstrip('\n'), load()['hosts']), remote
+    return identity(git('remote', 'get-url', remote).rstrip('\n'), load()), remote
 
 
 def permitted(repo):
@@ -201,6 +226,8 @@ def status(args):
             print('  ' + repo)
     for name, host in sorted(rules['hosts'].items()):
         print('SSH host %s means %s' % (name, host))
+    for host in sorted(rules['forges']):
+        print('one name for HTTPS and SSH on %s' % host)
 
 
 # --- pack ------------------------------------------------------------------
@@ -254,8 +281,19 @@ def changes(text):
         yield rows[at + 1], facts[:parents + 1], facts[-1]
 
 
+def refuse_secrets(paths):
+    risky = {path for path in paths if looks_secret(path)}
+    if risky:
+        raise Problem('these files look like secrets, so nothing was packed: %s. Ignore them in Git, '
+                      'or commit them yourself if they are harmless' % some(risky))
+
+
 def snapshot(base, top):
     """Commit what is staged, and on top of it every other non-ignored change. Index, branch and files stay."""
+    # Before "git add", which copies every file it meets into Git's own data.
+    new, gone = (git('ls-files', '-z', *which, cwd=top).split('\0')
+                 for which in (['--others', '--modified', '--exclude-standard'], ['--deleted']))
+    refuse_secrets(set(new) - set(gone))
     with tempfile.TemporaryDirectory() as folder:
         real, trees = Path(top, git('rev-parse', '--git-path', 'index', cwd=top).rstrip('\n')), []
         for add in (False, True):
@@ -270,10 +308,7 @@ def snapshot(base, top):
     layers = [list(changes(git('diff-tree', '-r', '-z', '--raw', '--no-renames', old, new, cwd=top)))
               for old, new in ((base + '^{tree}', trees[0]), trees)]
     changed = layers[0] + layers[1]
-    risky = {path for path, _, status in changed if status != 'D' and looks_secret(path)}
-    if risky:
-        raise Problem('these files look like secrets, so nothing was packed: %s. Ignore them in Git, '
-                      'or commit them yourself if they are harmless' % some(risky))
+    refuse_secrets(path for path, _, status in changed if status != 'D')
     nested = {path for path, modes, _ in changed if '160000' in modes}
     if nested:
         raise Problem('changed submodules or nested repositories cannot be packed: ' + some(nested))
@@ -282,14 +317,17 @@ def snapshot(base, top):
     return staged, commit, len({path for path, _, _ in changed})
 
 
-def warn_ignored(staged, commit, cwd):
+def ignored_files(staged, commit, cwd):
     """Files added with "git add -N --force" arrive, but an ignore rule then hides them from Git."""
     rows = git('diff-tree', '-r', '-z', '--raw', '--no-renames', staged, commit, cwd=cwd)
     added = [path for path, _, status in changes(rows) if status == 'A']
     hidden = git('check-ignore', '--no-index', '-z', '--stdin', stdin='\0'.join(added), ok=(0, 1), cwd=cwd)
+    return list(filter(None, hidden.split('\0')))
+
+
+def warn_ignored(hidden):
     if hidden:
-        print('WARNING: ignored files, which Git does not show after unpacking: '
-              + some(hidden.rstrip('\0').split('\0')))
+        print('WARNING: ignored files, which Git does not show after unpacking: ' + some(hidden))
 
 
 def tracking(remote):
@@ -312,13 +350,12 @@ def pointers(blobs):
     if any(row.endswith(' missing') for row in rows):
         raise Problem('this clone lacks objects of its own history')
     small = [row.split()[0] for row in rows if ' blob ' in row and int(row.split()[2]) < 1024]
-    data, found = raw('cat-file', '--batch', stdin='\n'.join(small)), set()
-    while data:
-        head, data = data.split(b'\n', 1)
+    stream, found = io.BytesIO(raw('cat-file', '--batch', stdin='\n'.join(small))), set()
+    for head in iter(stream.readline, b''):
         name, _, size = head.split()
-        if data.startswith(LFS) and b'\noid sha256:' in data[:int(size)]:
+        data = stream.read(int(size) + 1)
+        if data.startswith(LFS) and b'\noid sha256:' in data:
             found.add(name.decode())
-        data = data[int(size) + 1:]
     return found
 
 
@@ -345,6 +382,9 @@ def refuse_unpushed_lfs(commit, known):
     """The content of a new LFS file is on this device only, and not in Git."""
     rows = git('rev-list', '--objects', '--stdin', stdin='\n'.join([commit, *known])).split('\n')
     found = pointers([row.split(' ')[0] for row in rows if row])
+    if found and known:  # The list above leaves out only what is in the newest known commits.
+        older = git('rev-list', '--objects', '--stdin', stdin='\n'.join(name[1:] for name in known))
+        found -= {row.split(' ')[0] for row in older.split('\n')}
     if found:
         names = lfs_files(commit, found) or {row.split(' ', 1)[1] for row in rows if row.split(' ')[0] in found}
         raise Problem('these Git LFS files are new or changed, and a pack cannot carry their content: %s. '
@@ -362,7 +402,8 @@ def warn_secrets(commits):
 
 
 def session_files(harness, ident):
-    """[(path inside the pack, source)] for exactly one session, from an allowlist, and its folder of extras."""
+    """[(path inside the pack, source)] for exactly one session, from an allowlist, its folder of extras, and
+    what else is in there."""
     if not UUID.fullmatch(ident):
         raise Problem('not a full session ID: %s' % ident)
     shown = next(path for name, path, _ in stores() if name == harness)
@@ -377,9 +418,9 @@ def session_files(harness, ident):
     if len(found) > (1 if harness == 'claude' else len({path.name for path in found})):
         raise Problem('several copies of the %s session %s exist; keep one' % (harness, ident))
     if harness == 'codex':
-        return [('session/' + path.relative_to(folder).as_posix(), path) for path in found], []
+        return [('session/' + path.relative_to(folder).as_posix(), path) for path in found], [], []
     main, = found
-    files, beside = [('session/main.jsonl', main)], main.with_suffix('')
+    files, beside, left = [('session/main.jsonl', main)], main.with_suffix(''), []
     if beside.is_symlink():
         raise Problem('%s is a link to another place' % beside)
     if beside.is_dir():
@@ -387,8 +428,13 @@ def session_files(harness, ident):
             files += [('session/beside/' + path.relative_to(beside).as_posix(), path)
                       for path in sorted(beside.glob(rule)) if path.is_file() and not path.is_symlink()
                       and not path.parent.is_symlink()]
+        taken = {path for _, path in files}
+        for place, folders, names in os.walk(beside, onerror=lambda error: left.append(Path(error.filename))):
+            left += [path for path in map(Path(place).joinpath, folders + names)
+                     if path not in taken and (path.is_symlink() or not path.is_dir())]
     # The transcript can name this folder by either spelling.
-    return files, sorted({str(beside), os.path.abspath(shown / beside.relative_to(folder))})
+    return files, sorted({str(beside), os.path.abspath(shown / beside.relative_to(folder))}), [
+        path.relative_to(beside).as_posix() for path in left]
 
 
 def check_links(folder, names):
@@ -411,11 +457,18 @@ def check_links(folder, names):
             raise Problem('%s continues after byte %d of a file that has only %d' % (name, end, sizes[ident]))
 
 
+def is_transcript(name):
+    return name.endswith('.jsonl') and not name.startswith(RESULTS)
+
+
+def state_folder():
+    return Path(os.environ.get('XDG_STATE_HOME') or Path.home() / '.local/state') / 'agent-relay'
+
+
 # Which part of an installed session came with a pack. Written by unpack on this device, never read from a pack.
 
 def origin_path(harness, ident):
-    state = Path(os.environ.get('XDG_STATE_HOME') or Path.home() / '.local/state')
-    return state / 'agent-relay' / ('%s-%s.json' % (harness, ident))
+    return state_folder() / ('%s-%s.json' % (harness, ident))
 
 
 def origin(harness, ident, repo, top):
@@ -436,7 +489,7 @@ def origin(harness, ident, repo, top):
 def check_session(harness, folder, names, top, imported):
     """Every folder the session worked in must be in this checkout: the pack holds the whole conversation."""
     root, known, inside, outside = {Path(os.path.realpath(top))}, {}, False, set()
-    for name in (name for name in names if name.endswith('.jsonl')):
+    for name in filter(is_transcript, names):
         data, main = (folder / name).read_bytes(), not name.startswith('session/beside/')
         note, start, at = imported.get(name), 0, 0
         if isinstance(note, dict) and type(note.get('length')) is int and 0 < note['length'] <= len(data) \
@@ -474,19 +527,81 @@ def check_session(harness, folder, names, top, imported):
                       % (top, some(outside)))
 
 
-def copy(source, target):
+def copy(source, target, transcript):
     target.parent.mkdir(parents=True, exist_ok=True)
     data = source.read_bytes()
-    if source.suffix == '.jsonl' and not data.endswith(b'\n'):
-        data = data[:data.rfind(b'\n') + 1]  # The agent is still writing the last record.
+    if transcript and not data.endswith(b'\n'):
+        end = data.rfind(b'\n') + 1
+        try:
+            whole = isinstance(json.loads(data[end:]), dict)
+        except (ValueError, RecursionError):
+            whole = False  # The agent is still writing the last record.
+        # A whole one needs its line end: the resumed agent adds the next record right behind it.
+        data = data + b'\n' if whole else data[:end]
     target.write_bytes(data)
 
 
+# What a run makes for a short time is written down first, in a file that stays locked while the run lives. If the
+# run is killed, the next one removes exactly that. Nothing is ever found by its name or age.
+
+def remove_temporary(record):
+    where, ref, partial = Path(record['git']), record['ref'], record['partial']
+    if not where.is_absolute() or not ref.startswith(REF) or (partial is not None and not (
+            os.path.isabs(partial) and os.path.basename(partial).startswith('.partial-'))):
+        raise ValueError('it names something else')
+    if where.is_dir() and git('for-each-ref', ref, cwd=where):
+        git('update-ref', '-d', ref, cwd=where)
+    if partial is not None and os.path.lexists(partial):
+        shutil.rmtree(partial)
+
+
+@contextlib.contextmanager
+def recorded(ref, partial=None):
+    name = secrets.token_hex(8)
+    path, early = (state_folder() / 'running' / (start + name + end) for start, end in (('', '.json'), ('.', '')))
+    record = {'git': git('rev-parse', '--path-format=absolute', '--git-common-dir').rstrip('\n'), 'ref': ref,
+              'partial': partial and str(partial)}
+    write_new(early, json.dumps(record).encode(), [])
+    with early.open('r+') as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        early.rename(path)  # Other runs see it only now, locked.
+        LOCKS.append(lock)
+        try:
+            yield
+        finally:
+            try:
+                remove_temporary(record)
+                path.unlink()
+            except (Problem, OSError) as error:
+                print('WARNING: the next run will try again to remove what is left of this one (%s)'
+                      % visible(str(error)))
+            LOCKS.remove(lock)
+
+
+def clear_leftovers():
+    for path in sorted((state_folder() / 'running').glob('*.json')):
+        try:
+            with path.open('r+') as lock:
+                try:
+                    fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                except BlockingIOError:
+                    continue  # That run is still working.
+                remove_temporary(json.load(lock))
+                path.unlink()
+                print('removed the temporary files of a run that was killed')
+        except FileNotFoundError:
+            continue  # That run has just finished.
+        except (Problem, OSError, ValueError, KeyError, TypeError, AttributeError) as error:
+            print('WARNING: %s names what a killed run left behind, but it could not be removed: %s'
+                  % (visible(str(path)), visible(str(error))))
+
+
 def pack(args):
+    clear_leftovers()
     complete_clone()
     repo, remote = this_repo(args.remote)
     allowed = permitted(repo)
-    files, beside = session_files(args.harness, args.session)
+    files, beside, left = session_files(args.harness, args.session)
     top = git('rev-parse', '--show-toplevel').rstrip('\n')
     base = commit_at('HEAD')
     if not base:
@@ -499,10 +614,11 @@ def pack(args):
         raise Problem('choose a folder outside the repository')
     root.mkdir(parents=True, exist_ok=True, mode=0o700)
     # A hidden name until complete, so a half-written pack is never picked up.
-    partial = Path(tempfile.mkdtemp(prefix='.partial-', dir=root))
-    try:
+    partial = root / ('.partial-%s-%s' % (ident, secrets.token_hex(4)))
+    with recorded(REF + ident, partial):
+        partial.mkdir(mode=0o700)
         for name, source in files:
-            copy(source, partial / name)
+            copy(source, partial / name, is_transcript(name))
         names = [name for name, _ in files]
         if args.harness == 'codex':
             check_links(partial, names)
@@ -530,8 +646,10 @@ def pack(args):
         for path in partial.rglob('*'):
             path.chmod(0o700 if path.is_dir() else 0o600)
         warn_secrets(commits)
-        warn_ignored(staged, commit, top)
+        warn_ignored(ignored_files(staged, commit, top))
         lfs_notice(commit)
+        if left:
+            print('NOTE: not packed, from the folder of the session: ' + some(left))
         if without:
             print('NOTE: commits already known from %s are not in the pack. If the other device cannot fetch them, for '
                   'example after a branch was deleted there, pack again with --full-history.' % remote)
@@ -539,9 +657,6 @@ def pack(args):
             print('WARNING: the pack has the whole history of this branch, %d commit(s), readable to whoever gets it.'
                   % len(commits))
         partial.rename(root / ident)
-    except BaseException:
-        shutil.rmtree(partial, ignore_errors=True)
-        raise
     print('packed %s: %d uncommitted file(s), %d session file(s)\n%s' % (ident, changed, len(files), root / ident))
 
 
@@ -566,7 +681,7 @@ def read_pack(folder):
         raise Problem('not a readable pack: %s (%s: %s)' % (folder, type(error).__name__, error))
     if not ok:
         raise Problem('not a pack this version understands: %s' % folder)
-    shape = {'claude': r'session/(main\.jsonl|beside/(subagents/[^/]+\.jsonl?|tool-results/[^/]+\.txt))',
+    shape = {'claude': r'session/(main\.jsonl|beside/(subagents/[^/]+\.jsonl?|tool-results/(?!\.{1,2}$)[^/]+))',
              'codex': r'session/[0-9]{4}/[0-9]{2}/[0-9]{2}/rollout-[^/]+-%s(_%s)?\.jsonl' % (ident, UUID.pattern)
              }[manifest['harness']]
     for path in folder.rglob('*'):
@@ -588,8 +703,6 @@ def read_pack(folder):
 
 def moved(data, beside, new_place, results):
     """Claude Code names its saved tool results by full path. Change only those that are in the pack."""
-    if not results:
-        return data
     path = re.compile(r'(?<![A-Za-z0-9_.-])(?:%s)/tool-results/(%s)(?![A-Za-z0-9_-]|\.[A-Za-z0-9])' % (
         '|'.join(map(re.escape, beside)), '|'.join(map(re.escape, sorted(results, key=len, reverse=True)))))
 
@@ -629,7 +742,7 @@ def place(folder, manifest, worktree, undo):
     store_folder = next(path for name, path, _ in stores() if name == harness)
     project = store_folder / re.sub('[^A-Za-z0-9]', '-', str(worktree))
     if harness == 'claude':
-        results = {Path(name).name: renamed(Path(name).name) for name in names if '/tool-results/' in name}
+        results = {Path(name).name: renamed(Path(name).name) for name in names if name.startswith(RESULTS)}
     for name in names:
         data = (folder / name).read_bytes()
         if harness == 'codex':
@@ -637,10 +750,10 @@ def place(folder, manifest, worktree, undo):
         else:
             target = project / (new + '.jsonl' if name == 'session/main.jsonl' else
                                 new + '/' + renamed(name[len('session/beside/'):]))
-            if not name.endswith('.txt'):
-                data = moved(data, manifest['beside'], project / new, results)
-        for ident in fresh:
-            data = data.replace(ident.encode(), fresh[ident].encode())
+        if not name.startswith(RESULTS):
+            data = moved(data, manifest['beside'], project / new, results) if results else data
+            for ident in fresh:
+                data = data.replace(ident.encode(), fresh[ident].encode())
         write_new(target, data, undo)
         notes[renamed(name)] = {'length': len(data), 'sha256': hashlib.sha256(data).hexdigest()}
     # Lets this worktree be packed again, although the conversation so far names folders of the other device.
@@ -684,13 +797,15 @@ def remove_worktree(worktree, name, commits):
 
 
 def unpack(args):
+    clear_leftovers()
     complete_clone()
     folder = Path(args.pack).expanduser().resolve()
     manifest, saved = read_pack(folder)
     repo, _ = this_repo(args.remote)
     if manifest['repo'] != repo:
-        raise Problem('this pack is for %s, but this repository is %s. If one is an SSH alias of the other, list it '
-                      'under "hosts" in %s' % (manifest['repo'], repo, config_path()))
+        raise Problem('this pack is for %s, but this repository is %s. If both are the same, list an SSH alias '
+                      'under "hosts", or a server like GitHub under "forges", in %s'
+                      % (manifest['repo'], repo, config_path()))
     permitted(repo)
     ident, top = manifest['id'], main_checkout()
     worktree, name = top.parent / ('%s-relay-%s' % (top.name, ident)), 'relay-' + ident
@@ -704,7 +819,7 @@ def unpack(args):
         raise Problem('this clone lacks commits the pack builds on; run git fetch, then retry. If they are gone from '
                       'the remote, pack again with --full-history (%s)' % error)
     try:
-        try:
+        with recorded(ref):
             git('fetch', '--quiet', '--no-tags', '--no-write-fetch-head', '--no-recurse-submodules',
                 '--no-auto-maintenance', bundle, '%s:%s' % (REF + ident, ref))
             if (git('rev-parse', ref).strip() != commit or git('rev-list', '--parents', '--max-count=2', commit).split()
@@ -716,10 +831,8 @@ def unpack(args):
             # Back to the original commit: first the index as it was, then the branch. The files stay.
             git('reset', '--quiet', '--mixed', staged, cwd=worktree)
             git('reset', '--quiet', '--soft', base, cwd=worktree)
+            hidden = ignored_files(staged, commit, worktree)
             new = place(folder, manifest, worktree, undo)
-        finally:
-            if git('for-each-ref', ref):
-                git('update-ref', '-d', ref)
     except BaseException as error:
         left = []
         for step in reversed(undo):
@@ -733,7 +846,7 @@ def unpack(args):
                           % (error, '; '.join(left), shlex.quote(str(worktree)), name))
         raise
     age = datetime.datetime.now(datetime.timezone.utc) - saved.replace(tzinfo=datetime.timezone.utc)
-    warn_ignored(staged, commit, worktree)
+    warn_ignored(hidden)
     print('unpacked %s, saved %d minute(s) ago on branch %s'
           % (ident, age.total_seconds() // 60, one_line(manifest['branch']) or '(detached)'))
     print('Not included: work after that time, ignored files, running processes and pending approvals.')
@@ -770,7 +883,7 @@ def main(argv=None):
     sub.set_defaults(run=unpack)
     args = parser.parse_args(argv)
     for stream in (sys.stdout, sys.stderr):
-        stream.reconfigure(encoding='utf-8')
+        stream.reconfigure(encoding='utf-8', errors='backslashreplace')
     try:
         isolate()
         args.run(args)
