@@ -59,9 +59,17 @@ of this skill from before that change cannot read the new IDs, so update it on e
 
 Ask to pick up anyway. `recover.py` finds Claude Code and Codex sessions on the same device
 that worked in this repository and prints a digest: the requests, the last replies and the
-last commands with their results. The agent rebuilds the goal and next step from that. The
-script stores and sends nothing, but the agent that reads the digest sends it to its own model
-provider, like anything else it reads. Antigravity and Grok Build sessions are not covered.
+last commands with their results. The agent rebuilds the goal and next step from that.
+
+A session counts if it worked in a folder that is a checkout of this repository now, so one from
+a removed worktree can be missing. Command results are as good as the transcript: a background
+command shows only that it started, and a call the script cannot read is counted, not shown. The
+output says so when files or folders could not be searched.
+
+The script stores and sends nothing, but the agent that reads its output sends that to its own
+model provider, like anything else it reads. `list` therefore leaves out the requests of another
+agent's sessions, and the skill tells agents to ask you before reading them. The script cannot
+check that you agreed. Antigravity and Grok Build sessions are not covered.
 
 ## Moving unfinished work and the session itself (experimental)
 

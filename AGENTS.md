@@ -6,7 +6,8 @@ Git work, `recover.py` for sessions that ended without a brief. `install.py` lin
 
 1. Run `python3 -B -m unittest discover -s tests` before committing. Zero tests is a failure.
 2. `handoff.py` never pushes and never changes the branch, index or working tree.
-3. `recover.py` only prints. It never writes, and never reads outside the two session folders.
+3. `recover.py` only prints. It never writes, and never reads outside the two session folders,
+   and marks all session text with `>`.
 4. `relay.py` has no network code. A transport must follow the scope rules, so that work
    repositories can get stricter ones than personal ones.
 5. A failed Git command is an error, never an empty result.
