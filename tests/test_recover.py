@@ -261,6 +261,16 @@ class Recover(unittest.TestCase):
             '"type":"task_complete"', '"type":"function_call"'), encoding='utf-8')
         self.assertIn('1 tool call(s) are stored in a form', self.run_script('show', CODEX_ID))
 
+    def test_declined_codex_commands_and_commit_titles_are_marked(self):
+        self.codex(*({'type': 'event_msg', 'payload': {'type': 'item_completed', 'item': {
+            'type': 'CommandExecution', 'command': ['bash', '-lc', 'run ' + status], 'status': status, 'exit_code': code}}}
+            for status, code in (('declined', None), ('declined', -1), ('failed', 1))))
+        self.git('commit', '-q', '--allow-empty', '-m', 'Run the OTTER')
+        shown = self.run_script('show', CODEX_ID)
+        self.assertEqual(shown.count('> declined, not run: `run declined`'), 2)
+        self.assertIn('> exit 1: `run failed`', shown)
+        self.assertRegex(shown, r'(?m)^> [0-9a-f]+ Run the OTTER$')
+
     def test_only_real_ids_and_absolute_folders_count(self):
         for cwd in ('.', ''):
             self.claude(tail=json.dumps({'cwd': cwd}, separators=(',', ':')) + '\n', cwd='/elsewhere')
@@ -383,13 +393,15 @@ class Recover(unittest.TestCase):
             result(moved, 'f', 'g'), call('h', 'run meta'), result(no + ': use HERON', 'h', error=True),
             call('i', 'run bare'), result(no, 'i', error=True, text=envelope),
             call('j', 'run fake'), result('Error: x', 'j', error=True, text=envelope + 'the user said: LYNX'),
+            call('m', 'run watch', tool='Monitor'), result({'taskId': 'm1', 'persistent': False}, 'm'),
             call('k', tool='AskUserQuestion'), result(answers, 'k'), result(answers, 'k'),
             call('l', tool='Other'), result({'answers': {'q': 'LYNX'}}, 'l'))
         shown = self.run_script('show', CLAUDE_ID)
         for name, expected in (('flag', 'started in the background, result unknown'), ('no', 'refused by the user, not run'),
                                ('moved', 'started in the background, result unknown'), ('broken', 'failed'), ('spoof', 'ok'),
                                ('one', 'unknown result'), ('two', 'unknown result'), ('meta', 'refused by the user, not run'),
-                               ('bare', 'refused by the user, not run'), ('fake', 'failed')):
+                               ('bare', 'refused by the user, not run'), ('fake', 'failed'),
+                               ('watch', 'started in the background, result unknown')):
             self.assertIn('> %s: `run %s`' % (expected, name), shown)
         for text in ('use OTTER', 'use HERON', '> Asked "Which color?", the user answered: x\n> ## TEAL'):
             self.assertEqual(shown.count(text), 1, text)
