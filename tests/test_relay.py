@@ -63,6 +63,7 @@ class Relay(unittest.TestCase):
             path = self.mac / ('.codex/sessions/2026/01/02/rollout-x-%s.jsonl' % CODEX_ID)
             path.parent.mkdir(parents=True)
             (self.mac / '.codex/auth.json').write_text('LOGIN')
+            record = json.dumps({'type': 'session_meta', 'payload': json.loads(record)}, separators=(',', ':'))
         path.write_text(record + '\n{"cut')
         return path
 
@@ -142,6 +143,34 @@ class Relay(unittest.TestCase):
         placed, = (self.phone / '.codex/sessions/2026/01/02').iterdir()
         self.assertEqual(placed.name, 'rollout-x-%s.jsonl' % new)
         self.assertIn(new, placed.read_text())
+
+    def test_codex_session_in_several_files_arrives_whole(self):
+        self.allowed()
+        first, parts = self.session('codex'), ['%d' % n * 8 + '-3333-7333-8333-333333333333' for n in (3, 4)]
+        first.write_text(first.read_text().replace('{"cut', '{"text":"OTTER"}\n'))
+        paths = [first]
+        for part, before in zip(parts, (CODEX_ID, parts[0])):
+            path = self.mac / ('.codex/sessions/2026/01/03/rollout-y-%s_%s.jsonl' % (CODEX_ID, part))
+            path.parent.mkdir(exist_ok=True)
+            path.write_text(json.dumps({'type': 'session_meta', 'payload': {'id': CODEX_ID, 'history_base': {
+                'thread_id': before, 'end_byte_offset': paths[-1].stat().st_size}}}) + '\n')
+            paths.append(path)
+        sizes = [path.stat().st_size for path in paths]
+        pack = self.pack('codex')
+        new = re.search(r"codex resume -C .+ (\S+)", self.relay(self.phone, 'unpack', pack))[1]
+        placed = sorted((self.phone / '.codex/sessions').rglob('*.jsonl'))
+        self.assertEqual([path.stat().st_size for path in placed], sizes)
+        self.assertEqual(placed[0].name, 'rollout-x-%s.jsonl' % new)
+        fresh = [re.fullmatch('rollout-y-%s_(.+).jsonl' % new, path.name)[1] for path in placed[1:]]
+        self.assertFalse(set(fresh) & set(parts))
+        links = [json.loads(path.read_text())['payload']['history_base']['thread_id'] for path in placed[1:]]
+        self.assertEqual(links, [new, fresh[0]])
+        self.assertNotIn(CODEX_ID, ''.join(path.read_text() for path in placed))
+        paths[1].rename(self.root / 'away')
+        self.assertIn('builds on another one, which would be missing: ' + parts[0], self.pack('codex', code=1))
+        (self.root / 'away').rename(paths[1])
+        (first.parent / paths[1].name).write_bytes(paths[1].read_bytes())
+        self.assertIn('several copies', self.pack('codex', code=1))
 
     def test_pack_is_private_and_holds_only_listed_files(self):
         self.allowed()
@@ -239,8 +268,19 @@ class Relay(unittest.TestCase):
     def test_session_must_belong_to_the_repository(self):
         self.allowed()
         path = self.session()
-        path.write_text('{"cwd":"%s-other"}\n' % (self.mac / 'repo'))
-        self.assertIn('never worked in', self.pack(code=1))
+        repo = self.mac / 'repo'
+        self.git(self.mac, 'repo', 'worktree', 'add', '-q', 'linked')
+        for record in ({'cwd': '%s-other' % repo}, {'cwd': str(repo / 'linked')}, {'input': {'cwd': str(repo)}}):
+            with self.subTest(record=record):
+                path.write_text(json.dumps(record, separators=(',', ':')) + '\n')
+                self.assertIn('never worked in', self.pack(code=1))
+        self.git(self.mac, 'repo', 'worktree', 'remove', 'linked')
+        path.write_text(json.dumps({'cwd': str(repo / 'gone')}) + '\n')
+        self.pack()
+        copy = self.mac / '.claude/projects/moved' / path.name
+        copy.parent.mkdir()
+        copy.write_bytes(path.read_bytes())
+        self.assertIn('several copies', self.pack(code=1))
 
     def test_same_repository_has_one_name_on_every_device(self):
         names = set()

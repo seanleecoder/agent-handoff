@@ -28,7 +28,7 @@ import time
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'skills/handoff'))
 from handoff import Problem, branch, commit_at, pick_remote  # noqa: E402
-from recover import mentions, stores  # noqa: E402
+from recover import Session, belongs, session_id, stores, transcripts  # noqa: E402
 
 FORMAT = 1
 SCOPES = ('personal', 'work')
@@ -172,22 +172,44 @@ def snapshot(base):
 
 
 def session_files(harness, ident):
-    """[(path inside the pack, source)] for exactly one session, from an allowlist."""
+    """The transcripts of exactly one session, and [(path inside the pack, source)] from an allowlist."""
     if not UUID.fullmatch(ident):
         raise Problem('not a full session ID: %s' % ident)
-    folder, pattern = next((folder, pattern) for name, folder, pattern in stores() if name == harness)
-    found = [path for path in folder.glob(pattern.replace('*.jsonl', '*%s.jsonl' % ident)) if not path.is_symlink()]
-    if len(found) != 1:
-        raise Problem('%d %s sessions have the ID %s' % (len(found), harness, ident))
+    folder = next(Path(os.path.realpath(path)) for name, path, _ in stores() if name == harness)
+    closed = []
+    found = [path for path in transcripts(harness, folder, closed)
+             if session_id(harness, path) == ident and not path.is_symlink()]
+    if closed and (harness == 'codex' or not found):
+        raise Problem('cannot search %s, so files of the session could be missing' % ', '.join(sorted(closed)))
+    if not found:
+        raise Problem('no %s session has the ID %s' % (harness, ident))
+    found.sort(key=lambda path: path.name)
+    if len(found) > (1 if harness == 'claude' else len({path.name for path in found})):
+        raise Problem('several copies of the %s session %s exist; keep one' % (harness, ident))
+    if harness == 'codex':
+        # A long session continues in further files. Each names the file it builds on, and how much of it.
+        missing = {base(path) for path in found} - {None} - {UUID.findall(path.name)[-1] for path in found}
+        if missing:
+            raise Problem('the session builds on another one, which would be missing: ' + ', '.join(sorted(missing)))
+        return found, [('session/' + path.relative_to(folder).as_posix(), path) for path in found]
     main, = found
-    files = [('session/' + ('main.jsonl' if harness == 'claude' else main.relative_to(folder).as_posix()), main)]
+    files = [('session/main.jsonl', main)]
     beside = main.with_suffix('')
-    if harness == 'claude' and beside.is_dir():
+    if beside.is_dir():
         for rule in BESIDE:
             files += [('session/beside/' + path.relative_to(beside).as_posix(), path)
                       for path in sorted(beside.glob(rule)) if path.is_file() and not path.is_symlink()
                       and not path.parent.is_symlink()]
-    return main, files
+    return found, files
+
+
+def base(path):
+    """The ID of the file that a Codex transcript continues, or None."""
+    with path.open(encoding='utf-8', errors='replace') as stream:
+        try:
+            return json.loads(stream.readline())['payload']['history_base']['thread_id']
+        except (ValueError, KeyError, TypeError):
+            return None
 
 
 def copy(source, target):
@@ -201,10 +223,10 @@ def copy(source, target):
 def pack(args):
     repo = this_repo(args.remote)
     allowed = permitted(repo)
-    main, files = session_files(args.harness, args.session)
+    transcript, files = session_files(args.harness, args.session)
     top = git('rev-parse', '--show-toplevel').rstrip('\n')
-    folder = '"cwd":' + json.dumps(top, ensure_ascii=False)[:-1]
-    if not mentions(main, [(folder + end).encode() for end in ('"', '/')]):
+    # Only this checkout: the unfinished work of another one would not be in the pack.
+    if not any(belongs(folder, {Path(os.path.realpath(top))}) for folder in Session(args.harness, transcript).folders):
         raise Problem('that session never worked in %s' % top)
     base = commit_at('HEAD')
     if not base:
@@ -257,44 +279,54 @@ def read_pack(folder):
         raise Problem('not a pack this version understands: %s' % folder)
     ident = manifest['session']
     shape = {'claude': r'session/(main\.jsonl|beside/(subagents/[^/]+\.jsonl?|tool-results/[^/]+\.txt))',
-             'codex': r'session/[0-9]{4}/[0-9]{2}/[0-9]{2}/rollout-[^/]+-%s\.jsonl' % ident}[manifest['harness']]
+             'codex': r'session/[0-9]{4}/[0-9]{2}/[0-9]{2}/rollout-[^/]+-%s(_%s)?\.jsonl' % (ident, UUID.pattern)
+             }[manifest['harness']]
     for path in folder.rglob('*'):
         name = path.relative_to(folder).as_posix()
         if path.is_symlink() or (path.is_file() and name != 'manifest.json' and name not in manifest['files']):
             raise Problem('unexpected entry in the pack: %s' % name)
     names = [name for name in manifest['files'] if name != 'code.bundle']
     mains = [name for name in names if not name.startswith('session/beside/')]
-    if 'code.bundle' not in manifest['files'] or len(mains) != 1 or not all(re.fullmatch(shape, name) for name in names):
+    if 'code.bundle' not in manifest['files'] or not mains or not all(re.fullmatch(shape, name) for name in names):
         raise Problem('the pack lists files it should not have, or lacks some')
     for name, digest in manifest['files'].items():
         path = folder / name
         if not path.is_file() or hashlib.sha256(path.read_bytes()).hexdigest() != digest:
             raise Problem('the pack is damaged: %s' % name)
-    return manifest, mains[0]
+    return manifest
 
 
-def place(folder, manifest, main, worktree):
-    """Install the session under a new ID, so it can never collide with the original."""
+def place(folder, manifest, worktree):
+    """Install the session under new IDs, so it can never collide with the original."""
     old = manifest['session']
-    new = old[:-12] + secrets.token_hex(6)
+    names = [name for name in manifest['files'] if name != 'code.bundle']
+    # The files of a Codex session refer to each other by ID and position, so the length must stay the same.
+    fresh = {ident: ident[:-12] + secrets.token_hex(6)
+             for ident in {old}.union(*(UUID.findall(name) for name in names if manifest['harness'] == 'codex'))}
+
+    def renamed(text):
+        return UUID.sub(lambda found: fresh.get(found[0], found[0]), text)
+    new = fresh[old]
     store_folder = next(path for name, path, _ in stores() if name == manifest['harness'])
     if manifest['harness'] == 'claude':
         project = store_folder / re.sub('[^A-Za-z0-9]', '-', str(worktree))
-        targets = {name: project / (new + '.jsonl') if name == main else
-                   project / new / name[len('session/beside/'):].replace(old, new)
-                   for name in manifest['files'] if name != 'code.bundle'}
+        targets = {name: project / (new + '.jsonl') if name == 'session/main.jsonl' else
+                   project / new / renamed(name[len('session/beside/'):]) for name in names}
     else:
-        targets = {main: store_folder / main[len('session/'):].replace(old, new)}
+        targets = {name: store_folder / renamed(name[len('session/'):]) for name in names}
     for name, target in targets.items():
         target.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
         with open(target, 'xb', opener=lambda path, flags: os.open(path, flags, 0o600)) as stream:
-            stream.write((folder / name).read_bytes().replace(old.encode(), new.encode()))
+            data = (folder / name).read_bytes()
+            for ident in fresh:
+                data = data.replace(ident.encode(), fresh[ident].encode())
+            stream.write(data)
     return new
 
 
 def unpack(args):
     folder = Path(args.pack).expanduser().resolve()
-    manifest, main = read_pack(folder)
+    manifest = read_pack(folder)
     repo = this_repo(args.remote)
     if manifest['repo'] != repo:
         raise Problem('this pack is for %s, but this repository is %s' % (manifest['repo'], repo))
@@ -320,7 +352,7 @@ def unpack(args):
         git('reset', '--quiet', manifest['base'], cwd=worktree)
     finally:
         git('update-ref', '-d', ref)
-    new = place(folder, manifest, main, worktree)
+    new = place(folder, manifest, worktree)
     age = time.time() - datetime.datetime.strptime(manifest['saved'] + '+0000', '%Y-%m-%dT%H:%M:%SZ%z').timestamp()
     print('unpacked %s, saved %d minute(s) ago on branch %s' % (ident, age // 60, manifest['branch'] or '(detached)'))
     print('Not included: work after that time, ignored files, running processes and pending approvals.')

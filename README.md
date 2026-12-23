@@ -86,6 +86,8 @@ python3 -B relay/relay.py unpack ~/packs/PACK         # on the other device, in 
 - Unpacking makes a new worktree with the changes uncommitted, and gives the session copy a
   new ID. The original session and both existing checkouts stay as they are.
 - Staged and unstaged changes both arrive, as unstaged. Ignored files do not.
+- Codex keeps a long session in several files. All of them are packed, and it is an error if one
+  is missing or if the session continues another one.
 - Only repositories you allow can be packed or unpacked, each as `personal` or `work`. The
   `work` scope is off until you run `relay.py scope work on` on that device.
 - Files whose names look like secrets stop the pack. File contents and the transcript are not
