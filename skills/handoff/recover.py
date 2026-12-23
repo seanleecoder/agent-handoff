@@ -226,9 +226,10 @@ def search(skipped, ident='', days=None):
     """Yield the sessions that worked in this repository, newest first. Files left out go into the list skipped."""
     roots, known, files, done = checkouts(), {}, [], set()
     since = 0 if days is None else time.time() - days * 86400
+    name = '*%s*.jsonl' % ident if ident else '*.jsonl'  # Python 3.9 refuses '**.jsonl'.
     for harness, store, pattern in stores():
         store = store.resolve()
-        for path in store.glob(pattern.replace('*.jsonl', '*%s*.jsonl' % ident)):
+        for path in store.glob(pattern.replace('*.jsonl', name)):
             try:
                 if store not in path.resolve().parents:
                     skipped.append(path)
