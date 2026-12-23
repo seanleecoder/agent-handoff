@@ -94,15 +94,18 @@ python3 -B relay/relay.py unpack ~/packs/PACK         # on the other device, in 
 - From the folder of a Claude Code session, the subagents and all saved tool results are packed.
   `pack` names whatever else is in there and stays behind.
 - The session must have worked only in this checkout, because a pack holds the whole
-  conversation. One that also worked elsewhere is refused, even if that repository is allowed.
+  conversation. One that also worked elsewhere is refused, even if that repository is allowed. For
+  Codex this includes every command that it recorded as run in another folder, also a temporary
+  one. What a command read elsewhere, for example with `cat /other/file`, is not noticed.
   A session that came with a pack can be packed again: `unpack` notes in
   `~/.local/state/agent-relay` which part of it came from the other device.
-- `pack` refuses an output folder inside this repository or one of its other worktrees.
+- `pack` refuses an output folder inside any Git checkout, where the conversation could be
+  committed or end up in another pack.
 - Claude Code finds a session by the path of its checkout. If the new worktree's path is too long
   for that (over 200 characters), `unpack` refuses; use a clone with a shorter path.
 
-**When you update from an earlier version.** Its lists and packs (formats 1 and 2) are refused,
-because one name in them could stand for two repositories, such as `/srv/x` and `/srv/x.git`.
+**When you update from an earlier version.** Its lists and packs are refused, because one name in
+them could stand for two repositories, such as `/srv/x` and `/srv/x.git`.
 
 1. Unpack packs you still need with the version that made them, or keep the original checkout and
    session and pack again. Do not delete either before the new pack has arrived. Work that was
@@ -126,8 +129,9 @@ servers that work like GitHub, for example a company's GitLab:
 ```
 
 On any other SSH server, `alice@host:notes`, `bob@host:notes` and `host:/notes` are different
-repositories, and each needs its own `allow`. Also `x` and `x.git` are the same only on the servers
-named above and under `forges`. Elsewhere, use the same address on both devices.
+repositories, and each needs its own `allow`. Also `x` and `x.git`, or the same path over HTTP,
+HTTPS and `git://`, are the same only on the servers named above and under `forges`. Elsewhere, use
+the same address on both devices.
 
 Both devices must list the repository with the same scope, or `unpack` refuses the pack.
 
@@ -136,13 +140,14 @@ device cannot fetch the rest, for example because a branch was deleted, use
 `pack --full-history`. That pack is larger and shows the whole history to whoever gets it.
 
 **What stops a pack.** An unfinished merge, rebase, cherry-pick or revert; submodules with changes;
-Git LFS files whose content is not known to be pushed; partial clones, and shallow ones that lack
-needed history; and uncommitted files whose names look like secrets. If such a file is already
-committed, you get a warning. File contents and the transcript are not scanned, so treat a pack
-as private. You also get a warning, and the pack is made, for two things it lacks: commits of
-submodules that the packed commits newly use, which you have to push from the submodule; and
-changes to files that you marked `assume-unchanged` or `skip-worktree` in Git. For LFS files that
-are already pushed, the other device gets pointers: run `git lfs pull` there.
+Git LFS files whose content is not known to be pushed; sparse checkouts, also when unpacking;
+partial clones, and shallow ones that lack needed history; and uncommitted files whose names look
+like secrets. If such a file is already committed, you get a warning. File contents and the
+transcript are not scanned, so treat a pack as private. You also get a warning, and the pack is
+made, for two things it lacks: commits of submodules that the packed commits newly use, which you
+have to push from the submodule; and changes to files that you marked `assume-unchanged` or
+`skip-worktree` in Git. For LFS files that are already pushed, the other device gets pointers: run
+`git lfs pull` there.
 
 **If unpacking fails,** it removes what it made, and you can try again. If it is killed, the
 worktree `NAME-relay-PACK` and the branch `relay-PACK` can stay behind. First look with

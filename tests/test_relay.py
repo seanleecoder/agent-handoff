@@ -248,7 +248,7 @@ class Relay(unittest.TestCase):
             path.write_text(text)
             self.assertRegex(self.pack(code=1), 'cannot read|unexpected shape')
         # Names from before could stand for several repositories.
-        for old in (1, 2):
+        for old in (1, 2, 3):
             path.write_text(json.dumps(dict(good, format=old)))
             self.assertIn('move it away as a backup', self.pack(code=1))
             self.assertIn('move it away as a backup', self.relay(self.mac, 'allow', '--scope', 'personal', code=1))
@@ -300,8 +300,9 @@ class Relay(unittest.TestCase):
                 ('path', edit(escape), 'should not have'),
                 ('repo', edit(lambda manifest: manifest.update(repo='github.com/some/other')), 'this pack is for'),
                 ('base', edit(lambda manifest: manifest.update(base='0' * 40)), 'does not match its manifest'),
-                ('format', edit(lambda manifest: manifest.update(format=4)), 'not a pack this version'),
-                ('old', edit(lambda manifest: manifest.update(format=2)), 'pack the work again'),
+                ('format', edit(lambda manifest: manifest.update(format=5)), 'not a pack this version'),
+                ('odd format', edit(lambda manifest: manifest.update(format=True)), 'not a pack this version'),
+                ('old', edit(lambda manifest: manifest.update(format=3)), 'pack the work again'),
                 ('older', edit(lambda manifest: manifest.update(format=1)), 'pack the work again'),
                 ('no scope', edit(lambda manifest: manifest.pop('scope')), 'not a readable pack'),
                 ('odd scope', edit(lambda manifest: manifest.update(scope='other')), 'not a pack this version'),
@@ -382,11 +383,21 @@ class Relay(unittest.TestCase):
                  '[me@git.example.org:2222]:/srv/tool'),
                 ('ssh://git.example.org:2223/srv/tool', 'ssh://git.example.org:2223/srv/tool'),
                 ('ssh://git.example.org/srv/tool', 'me@git.example.org:/srv/tool'),
-                ('box:22/me/tool', 'https://box:22/me/tool'),
+                ('https://box:22/me/tool', 'https://box:22/me/tool'),
+                ('https://git.example.org/tool', 'https://me:TOKEN@git.example.org:443/tool/'),
+                ('http://git.example.org/tool', 'http://git.example.org:80/tool'),
+                ('git://git.example.org/tool', 'git://git.example.org/tool'),
                 ('ssh://[::1]:2222/tool', 'ssh://me@[::1]:2222/tool'), ('ssh://me@[::1]/~/tool', 'me@[::1]:tool'),
                 ('file:/srv/a@b:c/tool', '/srv/a@b:c/tool', 'file:///srv/a@b:c/tool/'),
                 ('file:/srv/a@b:c/tool.git', '/srv/a@b:c/tool.git', 'file:///srv/a@b:c/tool.git/'),
-                ('git.example.org/tool.git', 'https://git.example.org/tool.git/')):
+                ('https://git.example.org/tool.git', 'https://git.example.org/tool.git/'),
+                # Git decodes some of them.
+                ('file:/srv/a b', 'file:///srv/a%20b', '/srv/a b'),
+                ('file:/srv/a%20b', '/srv/a%20b', 'file:///srv/a%2520b'),
+                ('ssh://host/a b', 'ssh://host/a%20b', 'host:/a b'), ('ssh://host/a%20b', 'host:/a%20b'),
+                ('ssh://host/~bob/x', 'ssh://host/%7Ebob/x'), ('ssh://host/\\u001b[31m', 'ssh://host/%1b[31m'),
+                ('git://host/a b', 'git://host/a%20b'),
+                ('https://host/a%20b', 'https://host/a%20b')):
             for url in urls:
                 with self.subTest(url=url):
                     self.assertEqual(name(url), expected)
@@ -396,8 +407,10 @@ class Relay(unittest.TestCase):
         for url in ('alice@host:notes', 'host:/notes', 'ssh://host/notes'):
             self.git(self.mac, 'repo', 'remote', 'set-url', 'origin', url)
             self.assertIn('is not allowed', self.pack(code=1))
-        self.git(self.mac, 'repo', 'remote', 'set-url', 'origin', 'odd::https://me:TOKEN@host/x')
-        self.assertNotIn('TOKEN', self.relay(self.mac, 'allow', '--scope', 'personal', code=1))
+        for url in ('odd::https://me:TOKEN@host/x', 'file://host/srv/TOKEN', 'file:///srv/TOKEN%00x'):
+            self.git(self.mac, 'repo', 'remote', 'set-url', 'origin', url)
+            error = self.relay(self.mac, 'allow', '--scope', 'personal', code=1)
+            self.assertEqual(('not supported' in error, 'TOKEN' in error), (True, False), error)
         # Neither the branch nor push settings change which repository this is.
         self.git(self.mac, 'repo', 'remote', 'add', 'fork', 'https://github.com/fork/tool')
         self.git(self.mac, 'repo', 'config', 'remote.pushDefault', 'fork')
@@ -642,6 +655,27 @@ class Relay(unittest.TestCase):
                 self.assertRegex(self.pack(code=1), 'line 2 of .* is damaged')
                 file.write_text(old)
         old = path.read_text()
+        codex, inside, other = self.session('codex'), self.mac / 'repo/a b%', self.mac / 'other é'
+        start = codex.read_text().split('\n')[0] + '\n'
+        start += json.dumps({'type': 'turn_context', 'payload': {'cwd': str(self.mac / 'repo')}}) + '\n'
+
+        def ran(place):
+            return {'type': 'item_completed', 'item': {'type': 'CommandExecution', 'cwd': place}}
+
+        def call(**given):
+            return {'type': 'function_call', 'name': 'exec_command', 'arguments': json.dumps(given)}
+        for record, error in (
+                (ran(inside.as_uri()), None), (ran(str(inside)), None), (call(workdir='sub'), None), (call(), None),
+                (dict(call(), arguments='{'), None), (dict(call(workdir='/work'), name='other'), None),
+                (ran(other.as_uri()), 'also worked outside .*other é\n'), (ran(str(other)), 'also worked outside'),
+                (ran('file://host/x'), 'no readable folder'), (ran('x'), 'no readable folder'),
+                (ran(None), 'no readable folder'), (call(workdir=str(other)), 'also worked outside'),
+                (call(workdir='../other'), 'also worked outside'), (call(workdir=5), 'no readable folder'),
+                ({'type': 'local_shell_call', 'action': {'working_directory': str(other)}}, 'also worked outside')):
+            with self.subTest(record=record):
+                codex.write_text(start + json.dumps({'type': 'event_msg', 'payload': record}) + '\n')
+                output = self.pack('codex', code=1 if error else 0)
+                self.assertTrue(not error or re.search(error, output), output)
         # Complete, only without a line end.
         path.write_text(old.split('\n')[0] + '\n' + json.dumps({'cwd': '/work/secret'}))
         self.assertIn('also worked outside', self.pack(code=1))
@@ -806,15 +840,17 @@ class Relay(unittest.TestCase):
                     self.assertFalse((repo / 'x').exists() or (linked / 'x').exists() or (repo / '.git/x').exists())
             self.packs = self.mac / 'linked one else'
             self.pack(cwd=cwd)
-        self.git(self.mac, '.', 'clone', '-q', '--separate-git-dir', self.mac / 'apart', self.root / 'origin.git',
-                 'three')
-        path.write_text(json.dumps({'cwd': str(self.mac / 'three')}) + '\n')
-        self.packs = self.mac / 'apart/x'
-        self.assertIn('choose a folder outside', self.pack(cwd='three', code=1))
+        # Another repository could commit it or pack it, above all the one around a submodule.
+        self.git(self.mac, '.', 'init', '-q', 'around')
+        self.git(self.mac, 'around', '-c', 'protocol.file.allow=always', 'submodule', '--quiet', 'add',
+                 self.root / 'origin.git', 'deep/lib')
+        path.write_text(json.dumps({'cwd': str(self.mac / 'around/deep/lib')}) + '\n')
+        for place in (self.mac / 'around/packs', repo / 'x'):
+            self.packs = place
+            self.assertIn('choose a folder outside', self.pack(cwd='around/deep/lib', code=1))
+            self.assertFalse(place.exists())
         self.packs = self.mac / 'packs'
-        path.write_text(json.dumps({'cwd': str(linked)}) + '\n')
-        self.git(self.mac, 'repo', 'worktree', 'add', '-q', '--detach', self.mac / 'two\nbare')
-        self.assertIn('cannot read the list of worktrees', self.pack(cwd=linked, code=1))
+        self.pack(cwd='around/deep/lib')
 
     def test_two_runs_with_the_same_pack(self):
         self.allowed()
@@ -850,9 +886,11 @@ class Relay(unittest.TestCase):
         self.allowed()
         self.session()
         pack, before = self.pack(), self.state(self.phone)
-        half = ('case "$*" in *" worktree add "*) "%s" "$@"\ncd "%s" || exit\nprintf %%s > locked\n%%s\nexit 9;; esac'
+        half = ('case "$*" in *" worktree add "*) "%s" "$@"\ncd "%s" || exit\nprintf "%%s" > locked\n%%s\nexit 9;; esac'
                 % (shutil.which('git'), self.phone / 'repo/.git/worktrees' / ('repo-relay-' + pack.name)))
-        for reason, more in (('initializing', ':'), ('initializing', 'echo %s > HEAD' % ('0' * 40))):
+        # Git translates the reason.
+        german = '$([ "$LANGUAGE" = C ] && echo initializing || echo initialisiere)'
+        for reason, more in ((german, ':'), (german, 'echo %s > HEAD' % ('0' * 40))):
             error = self.relay(self.phone, 'unpack', pack, code=1, PATH=self.shim(half % (reason, more)))
             self.assertNotIn('Cleaning up failed', error)
             self.assertEqual(self.state(self.phone), before)
@@ -867,7 +905,12 @@ class Relay(unittest.TestCase):
             self.assertTrue((worktree / 'edited').exists())
             self.git(self.phone, 'repo', 'worktree', 'remove', '--force', '--force', worktree)
             self.git(self.phone, 'repo', 'branch', '-q', '-D', 'relay-' + pack.name)
-        self.unpack(pack)
+        # Git before 2.36 cannot list such a path clearly.
+        self.git(self.phone, 'repo', 'worktree', 'add', '-q', '--detach', '../two\nbare')
+        self.assertIn('cannot read the list of worktrees', self.relay(self.phone, 'unpack', pack, code=1))
+        self.git(self.phone, 'repo', 'worktree', 'remove', '../two\nbare')
+        self.git(self.phone, 'repo', 'worktree', 'add', '-q', '--detach', '../linked')
+        self.assertTrue(self.unpack(pack, cwd='linked')[0].exists())  # Still beside the main checkout.
 
     def test_leftovers_on_storage_that_is_away(self):
         self.allowed()
@@ -912,9 +955,35 @@ class Relay(unittest.TestCase):
         warning = '(assume-unchanged or skip-worktree): %s\n'
         self.assertIn(warning % 'edited, gone', self.pack(notes=True)[1])
         self.assertEqual((self.git(self.mac, 'repo', 'ls-files', '-v'), (repo / '.git/index').read_bytes()), before)
-        # A sparse checkout leaves files out on purpose.
-        self.git(self.mac, 'repo', 'config', 'core.sparseCheckout', 'true')
-        self.assertIn(warning % 'edited', self.pack(notes=True)[1])
+
+    def test_sparse_checkouts_are_refused(self):
+        self.allowed()
+        self.session()
+        for name in ('in/file', 'out/file'):
+            (self.mac / 'repo' / name).parent.mkdir()
+            (self.mac / 'repo' / name).write_text('old')
+        self.git(self.mac, 'repo', 'add', '.')
+        self.git(self.mac, 'repo', 'commit', '-q', '-m', 'folders')
+        for name in ('in/file', 'out/file'):
+            (self.mac / 'repo' / name).write_text('new')
+        pack = self.pack()
+        for home in (self.mac, self.phone):
+            # Git writes these settings itself, but some versions fail to when files have changes.
+            (home / 'repo/.git/info/sparse-checkout').write_text('/in/\n')
+            self.git(home, 'repo', 'config', 'core.sparseCheckout', 'true')
+        before = self.state(self.phone)
+        self.assertIn('git sparse-checkout disable', self.pack(code=1))
+        self.assertIn('git sparse-checkout disable', self.relay(self.phone, 'unpack', pack, code=1))
+        self.assertEqual(self.state(self.phone), before)
+        # A linked worktree can turn it off for itself, but a new one would have it.
+        self.git(self.phone, 'repo', 'config', 'extensions.worktreeConfig', 'true')
+        self.git(self.phone, 'repo', 'config', '--worktree', 'core.sparseCheckout', 'false')
+        self.assertIn('git sparse-checkout disable', self.relay(self.phone, 'unpack', pack, code=1))
+        for home in (self.mac, self.phone):
+            self.git(home, 'repo', 'config', 'core.sparseCheckout', 'false')
+        self.pack()
+        worktree = self.unpack(pack)[0]
+        self.assertEqual([(worktree / name).read_text() for name in ('in/file', 'out/file')], ['new', 'new'])
 
     def test_claude_finds_the_session_at_unusual_paths(self):
         self.allowed()

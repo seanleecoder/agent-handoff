@@ -28,13 +28,14 @@ import subprocess
 import sys
 import tempfile
 import time
+from urllib.parse import unquote
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'skills/handoff'))
 from handoff import Problem, branch, commit_at, one_line, visible  # noqa: E402
-from recover import belongs, session_id, stores, transcripts  # noqa: E402
+from recover import SHELL_TOOLS, belongs, session_id, stores, transcripts  # noqa: E402
 
-FORMAT = 3  # Of a pack.
-RULES = 3  # Of the file that says what may be packed.
+FORMAT = 4  # Of a pack.
+RULES = 4  # Of the file that says what may be packed.
 SCOPES = ('personal', 'work')
 REF = 'refs/relay/'
 SAVED = '%Y-%m-%dT%H:%M:%SZ'
@@ -79,6 +80,8 @@ def git(*args, **options):
 
 def isolate():
     """Variables that point Git at another repository, index or object store would redirect every command here."""
+    # Git translates even the reason of a lock. LC_ALL would also change how filters of the user read text.
+    os.environ['LANGUAGE'] = 'C'
     plain = {name: value for name, value in os.environ.items() if not name.startswith('GIT_')}
     shown = subprocess.run(['git', '--version'], env=plain, capture_output=True, encoding='utf-8').stdout.strip()
     version = re.match(r'git version ([0-9]+)\.([0-9]+)', shown)
@@ -107,6 +110,10 @@ def config_path():
     return Path(os.environ.get('XDG_CONFIG_HOME') or Path.home() / '.config') / 'agent-relay/repos.json'
 
 
+def earlier(value, current):
+    return type(value) is int and 0 < value < current
+
+
 def load():
     """Work starts switched off: a repository can be listed there long before it is enabled."""
     path = config_path()
@@ -116,7 +123,7 @@ def load():
         return {'format': RULES, 'scopes': {'personal': True, 'work': False}, 'repos': {}, 'hosts': {}, 'forges': []}
     except (ValueError, RecursionError) as error:
         raise Problem('cannot read %s: %s' % (path, error))
-    if isinstance(value, dict) and value.get('format') in (1, 2):
+    if isinstance(value, dict) and earlier(value.get('format'), RULES):
         raise Problem('%s is from an earlier version, in which one name could stand for several repositories. Nothing '
                       'is allowed until you move it away as a backup (mv %s %s) and run allow again for each '
                       'repository. Then copy "hosts" and "forges" from the backup, and switch scopes on again'
@@ -143,6 +150,12 @@ def store(value):
     os.replace(temporary, path)
 
 
+def file_path(url):
+    """The path in a file URL, as Git reads it, or None. Git ignores a host there, so such a URL is not taken."""
+    path = unquote(url[len('file://'):], errors='surrogateescape')
+    return path if url.startswith('file:///') and '\0' not in path else None
+
+
 def identity(url, rules):
     """The same repository gets the same name on every device, and no two repositories share one.
 
@@ -153,15 +166,18 @@ def identity(url, rules):
         re.fullmatch(r'(?:([^/:\[]*)@)?(\[[^/\]]+\]|[^/:@\[\]]+):(?!:)(.+)', url))
     if standard and standard[1] in PORTS:
         scheme, login, host, port, path = standard.groups()
-        path = '/' + path
+        # Git decodes these, but not HTTP, nor "host:path".
+        path = '/' + (path if scheme.startswith('http') else unquote(path, errors='surrogateescape'))
     elif short:
         scheme, port, (login, host, path) = 'ssh', None, short.groups()
         inside = re.fullmatch(r'\[(?:([^\]]*)@)?([^\]:@]+)(?::([0-9]+))?\]', host)  # [login@host:port]:path
         if inside:
             login, host, port = inside[1] or login, inside[2], inside[3]
-    elif url.startswith('file://') or not re.match(r'[A-Za-z][A-Za-z0-9+.-]*:(//|:)', url):
-        local = re.sub('^file://', '', url)
-        if not url.startswith('file://') and not os.path.isabs(url):
+    elif file_path(url):
+        return 'file:' + (file_path(url).rstrip('/') or '/')
+    elif not re.match(r'[A-Za-z][A-Za-z0-9+.-]*:(//|:)', url):
+        local = url
+        if not os.path.isabs(url):
             # Git starts at the top of the checkout. In a bare repository there is none, and this fails.
             local = os.path.realpath(os.path.join(git('rev-parse', '--show-toplevel').rstrip('\n'), url))
         return 'file:' + (local.rstrip('/') or '/')
@@ -175,8 +191,10 @@ def identity(url, rules):
     # Only there, "x" and "x.git" are surely the same. Elsewhere they can be two folders.
     forge = host in FORGES or host in map(str.lower, rules['forges'])
     path = re.sub(r'(\.git)?/*$' if forge else '/+$', '', path)
-    if forge or not ssh:
+    if forge:
         return '%s/%s' % (host, path.lstrip('/'))
+    if not ssh:
+        return '%s://%s%s' % (scheme, host, path)
     # Elsewhere, "host:x" is in the home folder of the login, and "host:/x" is not. Git takes "/~" for "~".
     path = path[1:] if path.startswith('/~') else path if path[:1] in ('/', '~') else '~/' + path
     owner = login.split(':')[0] + '@' if login and re.match('~(/|$)', path) else ''  # Never the password.
@@ -208,12 +226,12 @@ def allow(args):
     repo, rules = this_repo(args.remote)[0], load()
     rules['repos'][repo] = args.scope
     store(rules)
-    print('%s: %s (%s)' % (repo, args.scope, 'on' if rules['scopes'][args.scope] else 'scope is off'))
+    print('%s: %s (%s)' % (visible(repo), args.scope, 'on' if rules['scopes'][args.scope] else 'scope is off'))
 
 
 def deny(args):
     repo, rules = this_repo(args.remote)[0], load()
-    print('%s: %s' % (repo, 'removed' if rules['repos'].pop(repo, None) else 'was not listed'))
+    print('%s: %s' % (visible(repo), 'removed' if rules['repos'].pop(repo, None) else 'was not listed'))
     store(rules)
 
 
@@ -229,7 +247,7 @@ def status(args):
     for name in SCOPES:
         print('%s: %s' % (name, 'on' if rules['scopes'][name] else 'off'))
         for repo in sorted(repo for repo, where in rules['repos'].items() if where == name):
-            print('  ' + repo)
+            print('  ' + visible(repo))
     for name, host in sorted(rules['hosts'].items()):
         print('SSH host %s means %s' % (name, host))
     for host in sorted(rules['forges']):
@@ -244,10 +262,14 @@ def looks_secret(path):
 
 
 def complete_clone():
-    """A partial clone lacks objects that Git would load from the remote when they are needed."""
+    """A partial clone lacks objects that Git would load from the remote when needed. A sparse one hides files."""
     if ('true' in git('config', '--type=bool', '--get-regexp', r'^remote\..*\.promisor$', ok=(0, 1)).split()
             or git('config', '--get', 'extensions.partialClone', ok=(0, 1)).strip()):
         raise Problem('this is a partial clone, which works only with its remote; use a full clone')
+    # Git skips changes outside its patterns without a word. A new worktree would get the patterns too.
+    if 'true' in git('config', '--type=bool', '--get-all', 'core.sparseCheckout', ok=(0, 1)).split():
+        raise Problem('this is a sparse checkout, where changes can get lost; use a full clone, or first run '
+                      'git sparse-checkout disable')
 
 
 def worktrees():
@@ -259,18 +281,10 @@ def worktrees():
 
 
 def refuse_inside(root):
-    """A pack holds the whole conversation, so it must not lie where a later "git add" would find it."""
-    places = [main_folder(), *(path for path, _ in worktrees()), *(
-        git('rev-parse', name).rstrip('\n') for name in ('--show-toplevel', '--git-dir', '--git-common-dir'))]
-    known = set()
-    for path in places:
-        try:
-            known.add(tuple(folder_id(path)))
-        except FileNotFoundError:
-            pass  # The list also names worktrees that were deleted.
+    """A pack holds the whole conversation, so it must not lie where "git add" or another pack would collect it."""
     for folder in (root, *root.parents):
-        if os.path.lexists(folder) and tuple(folder_id(folder)) in known:
-            raise Problem('choose a folder outside this repository and its other worktrees; this one is in %s' % folder)
+        if os.path.lexists(folder / '.git'):
+            raise Problem('choose a folder outside every Git repository; this one is in %s' % folder)
 
 
 def refuse_unfinished(top):
@@ -319,11 +333,8 @@ def refuse_secrets(paths):
 
 def hidden_edits(top):
     """Files that may have changed, but are marked so that Git does not look. Works on a copy of the index."""
-    sparse = git('config', '--type=bool', '--get', 'core.sparseCheckout', ok=(0, 1), cwd=top).strip() == 'true'
     marked = {row[2:] for row in git('ls-files', '-v', '-z', cwd=top).split('\0')
-              if row and (row[0].islower() or row[0] == 'S')
-              # A sparse checkout leaves files out on purpose.
-              and not (sparse and row[0] in 'Ss' and not os.path.lexists(os.path.join(top, row[2:])))}
+              if row and (row[0].islower() or row[0] == 'S')}
     if not marked:
         return set()
     with tempfile.TemporaryDirectory() as folder:
@@ -551,12 +562,35 @@ def origin(harness, ident, repo, top):
     return note['files']
 
 
+def codex_folder(record, turn):
+    """The folder that a Codex record names, or None. Program code in a call is not interpreted: for every command
+    that ran, there is a record with the folder it really had."""
+    data = record.get('payload')
+    if not isinstance(data, dict):
+        return None
+    if record.get('type') in ('session_meta', 'turn_context'):
+        return data.get('cwd')
+    given, kind, item = None, data.get('type'), data.get('item')
+    if kind == 'item_completed' and isinstance(item, dict) and item.get('type') == 'CommandExecution':
+        place = item.get('cwd')
+        return isinstance(place, str) and (file_path(place) or os.path.isabs(place) and place)  # False is an error.
+    if kind == 'local_shell_call':
+        given = data.get('action')
+    elif kind in ('function_call', 'custom_tool_call') and data.get('name') in SHELL_TOOLS:
+        try:
+            given = json.loads(data.get('arguments', data.get('input')))
+        except (TypeError, ValueError, RecursionError):
+            pass  # Codex could not run that either.
+    place = (given.get('workdir') or given.get('working_directory')) if isinstance(given, dict) else None
+    return os.path.join(turn, place) if isinstance(place, str) else place
+
+
 def check_session(harness, folder, names, top, imported):
     """Every folder the session worked in must be in this checkout: the pack holds the whole conversation."""
     root, known, inside, outside = {Path(os.path.realpath(top))}, {}, False, set()
     for name in filter(is_transcript, names):
         data, main = (folder / name).read_bytes(), not name.startswith('session/beside/')
-        note, start, at = imported.get(name), 0, 0
+        note, start, at, turn = imported.get(name), 0, 0, ''
         if isinstance(note, dict) and type(note.get('length')) is int and 0 < note['length'] <= len(data) \
                 and hashlib.sha256(data[:note['length']]).hexdigest() == note.get('sha256'):
             start, inside = note['length'], inside or main
@@ -570,11 +604,9 @@ def check_session(harness, folder, names, top, imported):
                 record = None
             if not isinstance(record, dict):
                 raise Problem('line %d of %s is damaged; nothing was packed' % (number, name))
-            if harness == 'codex':
-                payload = record.get('payload')
-                record = payload if record.get('type') in ('session_meta', 'turn_context') \
-                    and isinstance(payload, dict) else {}
-            place = record.get('cwd')
+            place = record.get('cwd') if harness == 'claude' else codex_folder(record, turn)
+            if record.get('type') in ('session_meta', 'turn_context') and isinstance(place, str):
+                turn = place
             if place is None or position < start:
                 continue
             if not isinstance(place, str):
@@ -788,7 +820,7 @@ def read_pack(folder):
     """A pack comes from elsewhere: check every name and byte before using any of it."""
     try:
         manifest = json.loads((folder / 'manifest.json').read_text(encoding='utf-8'))
-        if manifest['format'] in (1, 2):
+        if earlier(manifest['format'], FORMAT):
             raise Problem('this pack is from an earlier version; pack the work again with this one')
         ident, saved = manifest['session'], datetime.datetime.strptime(manifest['saved'], SAVED)
         ok = (manifest['format'] == FORMAT and PACK.fullmatch(manifest['id']) and UUID.fullmatch(ident)
@@ -895,27 +927,21 @@ def place(folder, manifest, worktree, undo):
     return new
 
 
-def main_folder():
-    """The first checkout, which has the Git folder; of a bare repository, the Git folder itself."""
-    path, facts = worktrees()[0]
-    here = [os.path.realpath(git('rev-parse', name).rstrip('\n')) for name in ('--git-dir', '--git-common-dir')]
-    if facts == ['bare']:
-        return Path(path)
-    if here[0] == here[1]:
-        return Path(git('rev-parse', '--show-toplevel').rstrip('\n'))  # The list can name a separate Git folder.
-    if os.path.realpath(git('rev-parse', '--show-toplevel', ok=(0, 128), cwd=path).rstrip('\n') or '/') \
-            != os.path.realpath(path):
-        raise Problem('cannot tell where the main checkout is; use a separate clone')
-    return Path(path)
-
-
 def main_checkout():
     """The folder beside which the new worktree goes. Never one inside Git's own data."""
     if git('rev-parse', '--show-superproject-working-tree').strip():
         raise Problem('this is a submodule; unpack in a separate clone of it')
-    top = main_folder()
+    path, facts = worktrees()[0]
+    top = Path(path)
+    here = [os.path.realpath(git('rev-parse', name).rstrip('\n')) for name in ('--git-dir', '--git-common-dir')]
+    if facts != ['bare']:
+        if here[0] == here[1]:
+            top = Path(git('rev-parse', '--show-toplevel').rstrip('\n'))  # The list can name a separate Git folder.
+        elif os.path.realpath(git('rev-parse', '--show-toplevel', ok=(0, 128), cwd=top).rstrip('\n') or '/') \
+                != os.path.realpath(top):
+            raise Problem('cannot tell where the main checkout is; unpack in a separate clone')
     parent = Path(os.path.realpath(top.parent))
-    if Path(os.path.realpath(git('rev-parse', '--git-common-dir').rstrip('\n'))) in (parent, *parent.parents):
+    if Path(here[1]) in (parent, *parent.parents):
         raise Problem('the new worktree would be inside Git\'s own folder; unpack in a separate clone')
     return top
 
