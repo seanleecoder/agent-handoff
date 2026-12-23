@@ -37,13 +37,22 @@ class Relay(unittest.TestCase):
                     GIT_AUTHOR_NAME='Test', GIT_AUTHOR_EMAIL='test@example.org',
                     GIT_COMMITTER_NAME='Test', GIT_COMMITTER_EMAIL='test@example.org')
 
-    def git(self, home, cwd, *args):
-        return subprocess.run(['git', *map(str, args)], cwd=home / cwd, env=self.env(home), check=True,
-                              capture_output=True, encoding='utf-8', timeout=30).stdout.strip()
+    def git(self, home, cwd, *args, code=0):
+        done = subprocess.run(['git', *map(str, args)], cwd=home / cwd, env=self.env(home),
+                              capture_output=True, encoding='utf-8', timeout=30)
+        self.assertEqual(done.returncode, code, done.stdout + done.stderr)
+        return done.stdout.strip()
 
-    def relay(self, home, *args, code=0, cwd='repo'):
+    def commit(self, home, cwd, **files):
+        for name, text in files.items():
+            (home / cwd / name).write_text(text)
+        self.git(home, cwd, 'add', '--force', *files)
+        self.git(home, cwd, 'commit', '-q', '-m', ' '.join(files))
+        return self.git(home, cwd, 'rev-parse', 'HEAD')
+
+    def relay(self, home, *args, code=0, cwd='repo', **env):
         done = subprocess.run([sys.executable, '-I', '-B', str(SCRIPT), *map(str, args)], cwd=home / cwd,
-                              env=self.env(home), capture_output=True, encoding='utf-8', timeout=60)
+                              env=dict(self.env(home), **env), capture_output=True, encoding='utf-8', timeout=60)
         self.assertEqual(done.returncode, code, done.stdout + done.stderr)
         return done.stderr if code else done.stdout
 
@@ -56,7 +65,7 @@ class Relay(unittest.TestCase):
             for name in ('subagents/a.jsonl', 'tool-results/b.txt', 'memory/private.md', 'subagents/c.token'):
                 extra = path.with_suffix('') / name
                 extra.parent.mkdir(parents=True, exist_ok=True)
-                extra.write_text(name + '\n')
+                extra.write_text(json.dumps({'type': name}) + '\n')
             (path.with_suffix('') / 'tool-results/link.txt').symlink_to(self.mac / 'login.json')
             (self.mac / 'login.json').write_text('LOGIN')
         else:
@@ -67,10 +76,17 @@ class Relay(unittest.TestCase):
         path.write_text(record + '\n{"cut')
         return path
 
-    def pack(self, harness='claude', code=0):
-        output = self.relay(self.mac, 'pack', '--harness', harness, '--session',
-                            CLAUDE_ID if harness == 'claude' else CODEX_ID, '--to', self.packs, code=code)
-        return output if code else Path(output.strip().splitlines()[-1])
+    def pack(self, harness='claude', code=0, notes=False, args=(), **options):
+        output = self.relay(self.mac, 'pack', '--harness', harness, '--session', CLAUDE_ID if harness == 'claude'
+                            else CODEX_ID, '--to', self.packs, *args, code=code, **options)
+        pack = output if code else Path(output.strip().splitlines()[-1])
+        return (pack, output) if notes else pack
+
+    def unpack(self, pack, home=None, **options):
+        """(new worktree, new session ID, output)"""
+        home = home or self.phone
+        output = self.relay(home, 'unpack', pack, **options)
+        return home / ('repo-relay-' + Path(pack).name), re.search(r'(?:--resume|-C .+) (\S+)\n', output)[1], output
 
     def allowed(self, scope='personal'):
         for home in (self.mac, self.phone):
@@ -169,6 +185,8 @@ class Relay(unittest.TestCase):
         paths[1].rename(self.root / 'away')
         self.assertIn('builds on another one, which would be missing: ' + parts[0], self.pack('codex', code=1))
         (self.root / 'away').rename(paths[1])
+        first.write_text(first.read_text()[:-1])  # Now its last record is incomplete, and is left out.
+        self.assertRegex(self.pack('codex', code=1), 'continues after byte [0-9]+ of a file that has only [0-9]+')
         (first.parent / paths[1].name).write_bytes(paths[1].read_bytes())
         self.assertIn('several copies', self.pack('codex', code=1))
 
@@ -202,9 +220,15 @@ class Relay(unittest.TestCase):
         self.allowed()
         self.session()
         path = self.mac / '.config/agent-relay/repos.json'
-        for text in ('{', '{"format": 1, "scopes": {"personal": true}, "repos": {}}', '[]'):
+        good = json.loads(path.read_text())
+        for text in ('{', json.dumps(dict(good, scopes={'personal': True})), '[]', json.dumps(dict(good, hosts={'a': 'b/c'}))):
             path.write_text(text)
             self.assertRegex(self.pack(code=1), 'cannot read|unexpected shape')
+        # Names from before ports were kept could mean another server.
+        path.write_text(json.dumps(dict(good, format=1)))
+        self.assertIn('move it away as a backup', self.pack(code=1))
+        self.assertIn('move it away as a backup', self.relay(self.mac, 'allow', '--scope', 'personal', code=1))
+        self.assertEqual(json.loads(path.read_text()), dict(good, format=1))
 
     def test_secret_looking_files_stop_the_pack(self):
         self.allowed()
@@ -241,7 +265,13 @@ class Relay(unittest.TestCase):
                 ('path', edit(escape), 'should not have'),
                 ('repo', edit(lambda manifest: manifest.update(repo='github.com/some/other')), 'this pack is for'),
                 ('base', edit(lambda manifest: manifest.update(base='0' * 40)), 'does not match its manifest'),
-                ('format', edit(lambda manifest: manifest.update(format=2)), 'not a pack this version')):
+                ('format', edit(lambda manifest: manifest.update(format=3)), 'not a pack this version'),
+                ('old', edit(lambda manifest: manifest.update(format=1)), 'pack the work again'),
+                ('unsaved', edit(lambda manifest: manifest.pop('saved')), 'not a readable pack'),
+                ('time', edit(lambda manifest: manifest.update(saved='2026-1-2T03:04:05Z')), 'not a pack this version'),
+                ('branch', edit(lambda manifest: manifest.update(branch=None)), 'not a pack this version'),
+                ('staged', edit(lambda manifest: manifest.update(staged=manifest['base'])), 'does not match its'),
+                ('beside', edit(lambda manifest: manifest.update(beside=['/x/../' + CLAUDE_ID])), 'not a pack this')):
             with self.subTest(name=name):
                 bad = self.root / ('bad ' + name)
                 shutil.copytree(good, bad)
@@ -249,6 +279,8 @@ class Relay(unittest.TestCase):
                 self.assertIn(message, self.relay(self.phone, 'unpack', bad, code=1))
                 self.assertEqual(self.state(self.phone), before)
                 self.assertFalse((self.phone / '.claude').exists())
+        edit(lambda manifest: manifest.update(branch='x\x1b[2J\u202ey'))(good)
+        self.assertIn('on branch x\\u001b[2J\\u202ey\n', self.unpack(good)[2])
 
     def test_unpacking_twice_and_missing_commits_are_explained(self):
         self.allowed()
@@ -283,11 +315,273 @@ class Relay(unittest.TestCase):
         self.assertIn('several copies', self.pack(code=1))
 
     def test_same_repository_has_one_name_on_every_device(self):
-        names = set()
-        for url in ('git@GitHub.com:me/tool.git', 'https://user:token@github.com/me/tool', 'ssh://git@github.com:22/me/tool.git/'):
+        path = self.mac / '.config/agent-relay/repos.json'
+
+        def name(url):
             self.git(self.mac, 'repo', 'remote', 'set-url', 'origin', url)
-            names.add(self.relay(self.mac, 'allow', '--scope', 'personal'))
-        self.assertEqual(names, {'github.com/me/tool: personal (on)\n'})
+            return self.relay(self.mac, 'allow', '--scope', 'personal').strip().replace(': personal (on)', '')
+        name('/start')
+        rules = json.loads(path.read_text())
+        path.write_text(json.dumps(dict(rules, hosts={'work': 'github.com', 'box': 'git.example.org:2222', 'github.com': 'x'})))
+        for expected, *urls in (
+                ('github.com/me/tool', 'git@work:me/tool.git', 'ssh://git@work/me/tool'), ('work/me/tool', 'ssh://work:22/me/tool'),
+                ('github.com/me/tool', 'https://user:to@ken@GitHub.com:443/me/tool', 'http://github.com/me/tool.git/'),
+                ('x/me/tool', 'git@github.com:me/tool'),
+                ('git.example.org:2222/srv/tool', 'box:/srv/tool.git', 'ssh://me@git.example.org:2222/srv/tool',
+                 '[me@git.example.org:2222]:/srv/tool'),
+                ('git.example.org:2223/srv/tool', 'ssh://git.example.org:2223/srv/tool'),
+                ('git.example.org/srv/tool', 'me@git.example.org:/srv/tool'),
+                ('box:22/me/tool', 'https://box:22/me/tool'),
+                ('[::1]:2222/tool', 'ssh://me@[::1]:2222/tool'), ('[::1]/tool', 'me@[::1]:tool'),
+                ('file:/srv/a@b:c/tool', '/srv/a@b:c/tool.git', 'file:///srv/a@b:c/tool')):
+            for url in urls:
+                with self.subTest(url=url):
+                    self.assertEqual(name(url), expected)
+        self.git(self.mac, 'repo', 'remote', 'set-url', 'origin', 'odd::https://me:TOKEN@host/x')
+        self.assertNotIn('TOKEN', self.relay(self.mac, 'allow', '--scope', 'personal', code=1))
+        # Neither the branch nor push settings change which repository this is.
+        self.git(self.mac, 'repo', 'remote', 'add', 'fork', 'https://github.com/fork/tool')
+        self.git(self.mac, 'repo', 'config', 'remote.pushDefault', 'fork')
+        self.assertEqual(name('https://github.com/me/tool'), 'github.com/me/tool')
+        self.assertIn('github.com/fork/tool', self.relay(self.mac, 'allow', '--scope', 'work', '--remote', 'fork'))
+
+    def test_inherited_git_variables_are_refused(self):
+        self.allowed()
+        self.session()
+        pack, before = self.pack(), self.state(self.phone)
+        for name, value in (('GIT_DIR', self.phone / 'repo/.git'), ('GIT_WORK_TREE', self.phone / 'repo'),
+                            ('GIT_INDEX_FILE', 'x'), ('GIT_OBJECT_DIRECTORY', 'x'), ('GIT_NAMESPACE', 'x')):
+            self.assertIn('unset ' + name, self.relay(self.phone, 'unpack', pack, code=1, **{name: str(value)}))
+        self.assertEqual(self.state(self.phone), before)
+        self.unpack(pack, GIT_PREFIX='docs/', GIT_CONFIG_COUNT='0')
+
+    def test_unfinished_operations_are_refused_from_any_folder(self):
+        self.allowed()
+        self.session()
+        repo = self.mac / 'repo'
+        (repo / 'docs').mkdir()
+        start = self.git(self.mac, 'repo', 'rev-parse', 'HEAD')
+        self.git(self.mac, 'repo', 'checkout', '-q', '-b', 'side')
+        side = self.commit(self.mac, 'repo', edited='side')
+        self.git(self.mac, 'repo', 'checkout', '-q', 'main')
+        self.commit(self.mac, 'repo', edited='main')
+        for command in (['merge', side], ['cherry-pick', side], ['rebase', side], ['revert', '--no-edit', start]):
+            with self.subTest(command=command[0]):
+                if command[0] == 'revert':
+                    command[-1] = self.commit(self.mac, 'repo', edited='a')
+                    self.commit(self.mac, 'repo', edited='b')
+                self.git(self.mac, 'repo', *command, code=1)
+                self.assertIn('is unfinished here', self.pack(code=1, cwd='repo/docs'))
+                (repo / 'edited').write_text('resolved')
+                self.git(self.mac, 'repo', 'add', 'edited')
+                before = self.state(self.mac)
+                self.assertIn('is unfinished here', self.pack(code=1, cwd='repo/docs'))
+                self.assertEqual(self.state(self.mac), before)
+                self.git(self.mac, 'repo', command[0], '--abort')
+        self.pack(cwd='repo/docs')
+
+    def test_submodules(self):
+        self.allowed()
+        self.session()
+        library, local = self.root / 'library', ('-c', 'protocol.file.allow=always')
+        self.git(self.mac, '.', 'init', '-q', '-b', 'main', library)
+        self.commit(self.mac, library, code='1')
+        self.git(self.mac, 'repo', *local, 'submodule', '--quiet', 'add', library, 'lib')
+        self.git(self.mac, 'repo', 'commit', '-q', '-m', 'lib')
+        self.git(self.mac, 'repo', 'push', '-q', 'origin', 'main')
+        self.git(self.phone, 'repo', *local, 'pull', '-q')
+        self.git(self.phone, 'repo', *local, 'submodule', '--quiet', 'update', '--init')
+        for name in ('code', 'new'):
+            path = self.mac / 'repo/lib' / name
+            old = path.read_text() if path.exists() else None
+            path.write_text('changed')
+            self.assertIn('submodules with changes cannot be packed: lib', self.pack(code=1))
+            path.write_text(old) if old else path.unlink()
+        # A commit moves the submodule to a state the phone does not have. Unpacking must not fetch it.
+        moved = self.commit(self.mac, library, code='2')
+        self.git(self.mac, 'repo/lib', 'fetch', '-q')
+        self.git(self.mac, 'repo/lib', 'checkout', '-q', moved)
+        self.git(self.mac, 'repo', 'commit', '-q', '-a', '-m', 'move lib')
+        pack = self.pack()
+        for key, value in (('protocol.file.allow', 'always'), ('fetch.recurseSubmodules', 'true'),
+                           ('submodule.recurse', 'true')):
+            self.git(self.phone, 'repo', 'config', key, value)
+        self.unpack(pack)
+        self.git(self.phone, 'repo/lib', 'cat-file', '-e', moved, code=1)
+        # In a submodule, the new worktree would land inside the folder .git of the repository around it.
+        self.git(self.phone, 'repo/lib', 'remote', 'set-url', 'origin', self.root / 'origin.git')
+        self.assertIn('this is a submodule', self.relay(self.phone, 'unpack', pack, cwd='repo/lib', code=1))
+        self.assertEqual([path.name for path in (self.phone / 'repo/.git/modules').iterdir()], ['lib'])
+
+    def test_staged_and_unstaged_work_arrive_as_they_were(self):
+        self.allowed()
+        self.session()
+        repo = self.unfinished()
+        (repo / 'staged').write_text('staged, then edited again')
+        self.git(self.mac, 'repo', 'rm', '-q', '--cached', '.gitignore')
+        for name in ('kept', 'forced', 'planned'):
+            (repo / name).write_text('new')
+        (repo / '.gitignore').write_text('ignored\nforced\nplanned\n')
+        (repo / 'committed').write_text('only staged')
+        self.git(self.mac, 'repo', 'add', '--force', 'committed', 'kept', 'forced')
+        self.git(self.mac, 'repo', 'add', '--force', '--intent-to-add', 'planned')
+        (repo / 'committed').write_text('unpushed')
+
+        def work(home, cwd):
+            return [self.git(home, cwd, *args) for args in (
+                ['diff', '--cached'], ['diff', '--', ':!planned'], ['status', '--porcelain', '--', ':!planned'])]
+        pack, notes = self.pack(notes=True)
+        warning = 'WARNING: ignored files, which Git does not show after unpacking: planned\n'
+        self.assertIn(warning, notes)
+        worktree, new, output = self.unpack(pack)
+        self.assertIn(warning, output)
+        self.assertEqual(work(self.phone, worktree), work(self.mac, 'repo'))
+        self.assertEqual((worktree / 'planned').read_text(), 'new')
+        self.assertIn('only staged', self.git(self.phone, worktree, 'show', ':committed'))
+
+    def test_what_a_pack_builds_on(self):
+        self.allowed()
+        session = self.session()
+        # A fork's commit cannot be fetched from origin, so it has to be in the pack.
+        for name in ('fork', 'origin/fork'):
+            self.git(self.mac, '.', 'clone', '-q', '--bare', self.root / 'origin.git', self.root / name.replace('/', '-'))
+            # Not "remote add": newer Git refuses names like origin/fork, but older clones can have them.
+            self.git(self.mac, 'repo', 'config', 'remote.%s.url' % name, self.root / name.replace('/', '-'))
+            self.git(self.mac, 'repo', 'config', 'remote.%s.fetch' % name, '+refs/heads/*:refs/remotes/%s/*' % name)
+            self.commit(self.mac, 'repo', **{name.replace('/', '-'): 'x'})
+            self.git(self.mac, 'repo', 'push', '-q', name, 'main')
+        pack, notes = self.pack(notes=True)
+        self.assertIn('NOTE: commits already known from origin are not in the pack', notes)
+        self.assertNotIn('look like secrets', notes)
+        self.unpack(pack)
+        # The branch was deleted on the server, but this clone still remembers it.
+        self.git(self.mac, 'repo', 'checkout', '-q', '-b', 'topic')
+        self.commit(self.mac, 'repo', **{'.env': 'x'})
+        self.git(self.mac, 'repo', 'rm', '-q', '.env')
+        self.git(self.mac, 'repo', 'commit', '-q', '-m', 'remove')
+        self.assertIn("a later commit deletes them: .env\n", self.pack(notes=True)[1])
+        self.git(self.mac, 'repo', 'push', '-q', 'origin', 'topic')
+        self.git(self.mac, '.', '--git-dir', self.root / 'origin.git', 'branch', '-q', '-D', 'topic')
+        self.git(self.phone, 'repo', 'fetch', '-q')
+        self.assertIn('--full-history', self.relay(self.phone, 'unpack', self.pack(), code=1))
+        pack, notes = self.pack(notes=True, args=['--full-history'])
+        self.assertIn('the whole history of this branch', notes)
+        self.assertIn("a later commit deletes them: .env\n", notes)
+        self.unpack(pack)
+        self.git(self.mac, '.', 'clone', '-q', '--depth', '1', 'file://%s' % (self.root / 'fork'), 'shallow')
+        self.git(self.mac, 'shallow', 'remote', 'set-url', 'origin', self.root / 'origin.git')
+        session.write_text(json.dumps({'cwd': str(self.mac / 'shallow')}) + '\n')
+        self.pack(cwd='shallow')
+        self.assertIn('git fetch --unshallow', self.pack(cwd='shallow', args=['--full-history'], code=1))
+        self.git(self.mac, 'shallow', 'config', 'remote.origin.promisor', 'true')
+        self.assertIn('partial clone', self.pack(cwd='shallow', code=1))
+
+    def test_lfs_content_is_never_lost_silently(self):
+        self.allowed()
+        self.session()
+        clean = self.root / 'clean.py'
+        clean.write_text('import hashlib, sys\ndata = sys.stdin.buffer.read()\nprint("version https://git-lfs.github.com/'
+                         'spec/v1\\noid sha256:%s\\nsize %d" % (hashlib.sha256(data).hexdigest(), len(data)))\n')
+        for home in (self.mac, self.phone):
+            self.git(home, 'repo', 'config', 'filter.lfs.clean', '"%s" "%s"' % (sys.executable, clean))
+        repo = self.mac / 'repo'
+        self.commit(self.mac, 'repo', **{'.gitattributes': '*.psd filter=lfs\n', 'logo.psd': 'one'})
+        self.assertIn('new or changed, and a pack cannot carry their content: logo.psd', self.pack(code=1))
+        self.git(self.mac, 'repo', 'push', '-q', 'origin', 'main')
+        self.git(self.phone, 'repo', 'pull', '-q')
+        self.git(self.mac, 'repo', 'mv', 'logo.psd', 'same.psd')
+        for args in ([], ['--full-history']):
+            pack, notes = self.pack(notes=True, args=args)
+            self.assertIn('git lfs pull', notes)
+        output = self.unpack(pack)[2]
+        self.assertRegex(output, 'git lfs pull.*: same.psd\n')
+        (repo / 'same.psd').write_text('two')
+        self.assertIn('cannot carry their content: same.psd', self.pack(code=1, args=['--full-history']))
+        self.git(self.mac, 'repo', 'add', 'same.psd')
+        (repo / 'same.psd').write_text('one')
+        self.assertIn('cannot carry their content: same.psd', self.pack(code=1))
+
+    def test_whole_session_must_stay_in_this_checkout_also_when_it_returns(self):
+        self.allowed()
+        path = self.session()
+        agent = path.with_suffix('') / 'subagents/a.jsonl'
+        good = agent.read_text()
+        for file in (path, agent):
+            with self.subTest(file=file.name):
+                old = file.read_text()
+                file.write_text(old.split('\n')[0] + '\n' + json.dumps({'cwd': '/work/secret'}) + '\n')
+                self.assertIn('also worked outside', self.pack(code=1))
+                file.write_text(old.split('\n')[0] + '\n{"cut\n')
+                self.assertRegex(self.pack(code=1), 'line 2 of .* is damaged')
+                file.write_text(old)
+        agent.write_text(good)
+        beside = path.with_suffix('')
+        beside.rename(self.root / 'elsewhere')
+        beside.symlink_to(self.root / 'elsewhere')
+        self.assertIn('is a link to another place', self.pack(code=1))
+        beside.unlink()
+        # There, work goes on, and the session comes back. Its beginning names folders of the Mac.
+        worktree, new, _ = self.unpack(self.pack())
+        placed, = self.phone.glob('.claude/projects/*/%s.jsonl' % new)
+        note, = (self.phone / '.local/state/agent-relay').iterdir()
+        self.assertEqual((note.stat().st_mode & 0o777, note.parent.stat().st_mode & 0o777), (0o600, 0o700))
+        back = ('pack', '--harness', 'claude', '--session', new, '--to', self.packs)
+        self.relay(self.phone, *back, cwd=worktree)
+        with placed.open('a') as stream:
+            stream.write(json.dumps({'cwd': str(worktree)}) + '\n')
+        output = self.relay(self.phone, *back, cwd=worktree)
+        self.unpack(output.strip().splitlines()[-1], home=self.mac)
+        text, saved = placed.read_text(), note.read_text()
+        placed.write_text(text + json.dumps({'cwd': '/work/secret'}) + '\n')
+        self.assertRegex(self.relay(self.phone, *back, cwd=worktree, code=1), 'also worked outside .*: /work/secret\n')
+        placed.write_text(text.replace('HERON', 'OTTER'))
+        self.assertIn('also worked outside', self.relay(self.phone, *back, cwd=worktree, code=1))
+        placed.write_text(text)
+        note.write_text(saved.replace('repo-relay', 'other'))
+        self.assertIn('also worked outside', self.relay(self.phone, *back, cwd=worktree, code=1))
+
+    def test_paths_of_saved_tool_results_are_updated(self):
+        self.allowed()
+        path = self.session()
+        (path.with_suffix('') / 'tool-results/b.txt').write_text('RESULT')
+        # The store is reached through a link, so the folder has two spellings. JSON can escape any character.
+        (self.mac / '.claude').rename(self.mac / 'störe "1"')
+        (self.mac / '.claude').symlink_to(self.mac / 'störe "1"')
+        shown = str(path.with_suffix('') / 'tool-results/b.txt')
+        real = shown.replace('.claude', 'störe "1"')
+        other = str(path.with_suffix('') / 'tool-results/missing.txt')
+        first = '{"cwd":%s, "n": 1.0,"a":"\\"saved\\" to: %s.","b":"%s"}' % (
+            json.dumps(str(self.mac / 'repo')), shown.replace('-results', '\\u002dresults'), other)
+        plain = '{"z": 1e2,  "kept" : "\\u00e9 %s"}' % CLAUDE_ID
+        path.write_text('%s\n%s\n' % (first, plain))
+        (path.with_suffix('') / 'subagents/a.jsonl').write_text(json.dumps({'c': real}) + '\n')
+        worktree, new, _ = self.unpack(self.pack())
+        placed, = self.phone.glob('.claude/projects/*/%s.jsonl' % new)
+        one, two, _ = placed.read_text().split('\n')
+        found = json.loads(one)['a'][len('"saved" to: '):-1]
+        self.assertEqual(Path(found).read_text(), 'RESULT')
+        self.assertTrue(found.startswith(str(self.phone)))
+        self.assertEqual(json.loads(one)['b'], other.replace(CLAUDE_ID, new))
+        self.assertIn('"n": 1.0,', one)
+        self.assertEqual(two, plain.replace(CLAUDE_ID, new))
+        agent = json.loads((placed.with_suffix('') / 'subagents/a.jsonl').read_text())
+        self.assertEqual(agent['c'], found)
+
+    def test_failed_unpack_leaves_nothing_and_can_be_repeated(self):
+        self.allowed()
+        self.session()
+        self.unfinished()
+        pack = self.pack()
+        before = self.state(self.phone)
+        blocks = (self.phone / '.local', self.phone / '.claude', self.phone / 'repo/.git/worktrees')
+        for block in blocks:  # Files where a folder is needed: the last step, the session, the worktree.
+            with self.subTest(block=block.name):
+                block.write_text('x')
+                self.assertNotIn('Cleaning up failed', self.relay(self.phone, 'unpack', pack, code=1))
+                block.unlink()
+                self.assertEqual(self.state(self.phone), before)
+                self.assertEqual(sorted(path.name for path in self.phone.iterdir()), ['.config', 'repo'])
+        self.unpack(pack)
 
 
 if __name__ == '__main__':

@@ -83,15 +83,43 @@ python3 -B relay/relay.py unpack ~/packs/PACK         # on the other device, in 
 ```
 
 - **There is no transport yet.** Nothing here uses the network; a pack is a private folder.
-- Unpacking makes a new worktree with the changes uncommitted, and gives the session copy a
-  new ID. The original session and both existing checkouts stay as they are.
-- Staged and unstaged changes both arrive, as unstaged. Ignored files do not.
+  Your own Git hooks and filters still run, and the script cannot see what they do.
+- Unpacking makes a new worktree and gives the session copy a new ID. The original session and
+  both existing checkouts stay as they are.
+- Staged changes arrive staged, all others unstaged. Ignored files stay behind.
 - Codex keeps a long session in several files. All of them are packed, and it is an error if one
-  is missing or if the session continues another one.
-- Only repositories you allow can be packed or unpacked, each as `personal` or `work`. The
-  `work` scope is off until you run `relay.py scope work on` on that device.
-- Files whose names look like secrets stop the pack. File contents and the transcript are not
-  scanned, so treat a pack as private.
+  is missing or incomplete, or if the session continues another one.
+- The session must have worked only in this checkout, because a pack holds the whole
+  conversation. One that also worked elsewhere is refused, even if that repository is allowed.
+  A session that came with a pack can be packed again: `unpack` notes in
+  `~/.local/state/agent-relay` which part of it came from the other device.
+- Packs from versions before this one (format 1) cannot be read. Pack the work again.
+
+**What may be packed.** Only repositories you allow, each as `personal` or `work`. The `work` scope
+is off until you run `relay.py scope work on` on that device. A repository is known by the address
+of its remote: `origin`, else the only one, else the one you name with `--remote`. `allow` prints
+that name. If you use an SSH alias from `~/.ssh/config`, add it by hand to
+`~/.config/agent-relay/repos.json`, so that both devices use the same name:
+
+```json
+"hosts": {"github-work": "github.com", "box": "git.example.org:2222"}
+```
+
+**Commits.** A pack has the commits that this clone does not know from the remote. If the other
+device cannot fetch the rest, for example because a branch was deleted, use
+`pack --full-history`. That pack is larger and shows the whole history to whoever gets it.
+
+**What stops a pack.** An unfinished merge, rebase, cherry-pick or revert; submodules with changes;
+Git LFS files that are new, changed or not pushed; partial clones, and shallow ones that lack
+needed history; and uncommitted files whose names look like secrets. If such a file is already
+committed, you get a warning. File contents and the transcript are not scanned, so treat a pack
+as private. For LFS files that are already pushed, the other device gets pointers: run
+`git lfs pull` there.
+
+**If unpacking fails,** it removes what it made, and you can try again. If it is killed, look for
+the worktree `NAME-relay-PACK` and the branch `relay-PACK`, and remove them with
+`git worktree remove --force` and `git branch -D`. A copy of the session can stay behind too; it
+does no harm. Submodules are refused: unpack in a separate clone.
 
 ## Privacy
 
@@ -108,6 +136,10 @@ Early. Tested on Termux: saving and resuming with Claude Code and Codex. Antigra
 Build find the skill, but a full resume has not been tested there. The test suite passes on
 Linux and macOS, but nobody has used the skill with an agent on a Mac yet. Pushing briefs to
 real GitHub and GitLab servers is not tested either.
+
+`relay.py` was tested on Termux: Claude Code and Codex sessions were packed in one clone, unpacked
+in another and resumed, with an earlier version. With this version, Codex resumed an unpacked
+copy of a real session offline. Not tested: two real devices, a real Git LFS server.
 
 ## Tests
 
