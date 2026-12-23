@@ -165,6 +165,41 @@ folder. The files in `~/.local/state/agent-relay/running` name both. If the plac
 as a removed SD card, or is not the same one as before, the file stays and each run warns, until
 the place is back. If it is gone for good, delete that file.
 
+## One command for two devices (proof of concept)
+
+`relay/pickup.py` lists the agent sessions of both devices and opens the one you choose. It needs
+`tmux` on both, and `ssh` between them. **It has only run between two simulated devices on one
+phone, with a stand-in for `ssh`.** Try it that way, without any network or server:
+
+```sh
+python3 -B poc/two_devices.py up          # makes ~/pickup-poc with a "laptop" and a "phone"
+~/pickup-poc/laptop/pickup new claude     # work with the agent, then leave with Ctrl-b d
+~/pickup-poc/phone/pickup                 # the same session, seen from the phone
+touch ~/pickup-poc/laptop/off             # the laptop is asleep; the phone now offers the last copy
+python3 -B poc/two_devices.py down        # ends the agents
+```
+
+- **The other device is on:** you get the live session, also to answer a waiting approval.
+- **It is off:** you get the copy made after the last turn, as a new session in a new worktree. The
+  original stays as it is. If you continue both, you have two sessions; nothing merges them.
+- Copies are made for Claude Code and Codex, and only for repositories you allow with
+  `pickup.py add --scope personal`. Both devices check the scope rules above. Antigravity and Grok
+  Build sessions can only be opened live.
+- The hooks for this are given to each agent as it starts, so only sessions started with
+  `pickup.py new` are listed and copied. For Codex this replaces your own `notify` setting in those
+  sessions. No settings file is changed.
+- A copy that cannot be sent waits, and goes with the next turn or with `pickup.py sync`. The
+  receiving device keeps the newest copy of each session, for 14 days.
+
+For two real devices, run this on each, with the names swapped:
+
+```sh
+python3 -B relay/pickup.py setup --name phone --peer laptop --remote "python3 -I -B PATH/pickup.py"
+python3 -B relay/pickup.py add --scope personal      # in each repository
+```
+
+`--peer` is the name of the other device in `~/.ssh/config`, and `PATH` is where it has this folder.
+
 ## Privacy
 
 Everyone who can read the remote can read a pushed brief and the commits it carries. The
