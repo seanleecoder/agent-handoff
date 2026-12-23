@@ -10,6 +10,17 @@ import unittest
 SCRIPT = Path(__file__).resolve().parents[1] / 'skills/handoff/recover.py'
 CLAUDE_ID, CODEX_ID = '11111111-1111-4111-8111-111111111111', '22222222-2222-7222-8222-222222222222'
 
+DENY = '''
+import os, runpy, sys
+real, denied = os.scandir, sys.argv[1]
+def scandir(path='.'):
+    if os.fspath(path) == denied:
+        raise PermissionError(13, 'Permission denied', denied)
+    return real(path)
+os.scandir, sys.argv = scandir, sys.argv[2:]
+runpy.run_path(sys.argv[0], run_name='__main__')
+'''
+
 
 class Recover(unittest.TestCase):
     def setUp(self):
@@ -24,8 +35,10 @@ class Recover(unittest.TestCase):
                      ['-C', str(self.repo), 'commit', '-q', '--allow-empty', '-m', 'one']):
             subprocess.run(['git', *args], env=self.env, check=True, timeout=30)
 
-    def run_script(self, *args, code=0, cwd=None, **env):
-        done = subprocess.run([sys.executable, '-I', '-B', str(SCRIPT), *args], cwd=cwd or self.repo,
+    def run_script(self, *args, code=0, cwd=None, denied=None, **env):
+        # Root ignores file modes, so a folder that cannot be opened is simulated.
+        start = [str(SCRIPT)] if denied is None else ['-c', DENY, str(denied), str(SCRIPT)]
+        done = subprocess.run([sys.executable, '-I', '-B', *start, *args], cwd=cwd or self.repo,
                               env=dict(self.env, **env), capture_output=True, encoding='utf-8', timeout=60)
         self.assertEqual(done.returncode, code, done.stdout + done.stderr)
         return done.stderr if code else done.stdout
@@ -122,7 +135,9 @@ class Recover(unittest.TestCase):
         self.claude(tail='{"type":"assist')
         self.assertNotIn('WARNING', self.run_script('show', CLAUDE_ID))
         self.claude(tail='broken\n{}\n')
-        self.assertIn('1 unreadable record(s)', self.run_script('show', CLAUDE_ID))
+        shown = self.run_script('show', CLAUDE_ID)
+        self.assertIn('1 unreadable record(s)', shown)
+        self.assertEqual(shown.count('> fix the parser'), 1)
         self.claude(tail='{"cwd":"/cut\n{"type":"user"}\n')
         self.assertIn(CLAUDE_ID, self.run_script('list'))
 
@@ -218,7 +233,9 @@ class Recover(unittest.TestCase):
         listed = self.run_script('list')
         self.assertEqual(listed.count('\nclaude '), 1)
         self.assertIn('Skipped 2 session file(s)', listed)
-        self.assertIn('1 unreadable record(s)', self.run_script('show', CLAUDE_ID))
+        shown = self.run_script('show', CLAUDE_ID)
+        self.assertIn('1 unreadable record(s)', shown)
+        self.assertEqual(shown.count('> fix the parser'), 1)
 
     def test_another_agents_requests_need_the_users_word(self):
         self.claude()
@@ -243,6 +260,201 @@ class Recover(unittest.TestCase):
         path.write_text(path.read_text(encoding='utf-8').replace('item_completed', 'other').replace(
             '"type":"task_complete"', '"type":"function_call"'), encoding='utf-8')
         self.assertIn('1 tool call(s) are stored in a form', self.run_script('show', CODEX_ID))
+
+    def test_only_real_ids_and_absolute_folders_count(self):
+        for cwd in ('.', ''):
+            self.claude(tail=json.dumps({'cwd': cwd}, separators=(',', ':')) + '\n', cwd='/elsewhere')
+            self.assertNotIn(CLAUDE_ID, self.run_script('list'))
+            self.assertIn('0 sessions', self.run_script('show', CLAUDE_ID, code=1))
+        self.claude(tail='{"cwd":"."}\n', ident='aaaaaaaa-1111-4111-8111-11111111111A')
+        for name in ('backup', 'old-' + CLAUDE_ID):
+            self.claude(ident=name)
+        self.codex(ident='22222222')
+        listed = self.run_script('list', CLAUDE_CODE_SESSION_ID='AAAAAAAA-1111-4111-8111-11111111111a')
+        self.assertEqual(listed.count('\nclaude '), 1)
+        self.assertIn('aaaaaaaa-1111-4111-8111-11111111111a (THIS SESSION)', listed)
+        self.assertIn('folder %s\n' % self.repo, listed)
+        self.assertIn('Skipped 3 session file(s)', listed)
+        self.assertNotIn('backup', listed)
+        self.assertIn('fix the parser', self.run_script('show', 'AAAAAAAA'))
+
+    def test_an_incomplete_search_says_so(self):
+        side = self.home / 'side'
+        self.git('worktree', 'add', '-q', side)
+        self.claude(cwd=side)
+        self.codex()
+        self.assertIn(CLAUDE_ID, self.run_script('list'))
+        projects = self.home / '.claude/projects'
+        for command in (['list'], ['show', CODEX_ID]):
+            output = self.run_script(*command, denied=projects)
+            self.assertIn(CODEX_ID, output)
+            self.assertIn('1 folder(s) could not be searched', output)
+        (self.home / 'archive').mkdir()
+        (projects / 'linked').symlink_to(self.home / 'archive')
+        (projects / 'again').symlink_to(projects / 'any')
+        self.assertIn('1 folder(s) could not be searched', self.run_script('list'))
+        self.git('worktree', 'remove', side)
+        listed = self.run_script('list', denied=self.home / '.codex/sessions')
+        self.assertNotIn(CLAUDE_ID, listed)
+        self.assertNotIn(str(side), listed)
+        self.assertIn('None found in the folders that could be searched', listed)
+        self.assertIn('removed worktree can be missing', listed)
+
+    def test_codex_errors_end_a_turn_without_finishing_it(self):
+        def event(kind, **more):
+            return {'type': 'event_msg', 'payload': {'type': kind, **more}}
+        start, broken = event('task_started'), event('error', message='x')
+        limit = event('task_complete', last_agent_message=None, error={'message': 'x', 'codex_error_info': 'y'})
+        silent, done = event('task_complete', last_agent_message=None), event('task_complete', last_agent_message='ok')
+        for events, ended in (([start, limit], 'with an API'), ([start, broken, silent], 'with an API'),
+                              ([start, broken, event('task_complete')], 'with an API'), ([start, broken], 'with an API'),
+                              ([start, broken, done], 'after a finished'), ([start, silent], 'after a finished'),
+                              ([start, limit, start, silent], 'after a finished'), ([start, limit, start], 'in the middle'),
+                              ([start, silent, broken], 'after a finished')):
+            self.codex(*events)
+            self.assertIn('- Ended: ' + ended, self.run_script('show', CODEX_ID), events)
+            self.assertEqual('stopped mid-turn' in self.run_script('list'), ended != 'after a finished', events)
+
+    def test_a_placeholder_reply_does_not_finish_a_turn(self):
+        def reply(model, **more):
+            return json.dumps({'type': 'assistant', 'message': {'model': model, 'stop_reason': 'stop_sequence', 'content': [
+                {'type': 'text', 'text': 'No response requested.'}]}, **more}) + '\n'
+        self.claude(self.user('now the lexer'), tail=reply('<synthetic>', isApiErrorMessage=False))
+        shown = self.run_script('show', CLAUDE_ID)
+        self.assertIn('- Ended: in the middle', shown)
+        self.assertNotIn('No response requested', shown)
+        self.claude(self.user('now the lexer'), tail=reply('<synthetic>', isApiErrorMessage=True))
+        self.assertIn('- Ended: with an API', self.run_script('show', CLAUDE_ID))
+        self.claude(self.user('now the lexer'), tail=reply('real'))
+        shown = self.run_script('show', CLAUDE_ID)
+        self.assertIn('- Ended: after a finished', shown)
+        self.assertIn('> No response requested.', shown)
+
+    def test_text_added_by_the_tools_is_not_a_request(self):
+        self.claude(self.user('<bash-input>ls</bash-input>'), self.user('<bash-stdout>LYNX</bash-stdout><bash-stderr></bash-stderr>'),
+                    self.user('<ide_opened_file>LYNX</ide_opened_file>'))
+        shown = self.run_script('show', CLAUDE_ID)
+        self.assertNotIn('LYNX', shown)
+        self.assertIn('after a finished turn', shown)
+        self.claude(self.user('<ide_selection>LYNX</ide_selection>\nrename the OTTER'), self.user('<bash-input> the HERON'),
+                    self.user([{'type': 'text', 'text': '<ide_selection>LYNX</ide_selection>'},
+                               {'type': 'text', 'text': 'mind the MOOSE'}]), self.user('<skill>the BADGER</skill>'))
+        shown = self.run_script('show', CLAUDE_ID)
+        self.assertNotIn('LYNX', shown)
+        for text in ('OTTER', 'HERON', 'MOOSE', 'BADGER'):
+            self.assertIn(text, shown)
+        self.codex(*({'type': 'response_item', 'payload': {'type': 'message', 'role': 'user', 'content': [
+            {'type': 'input_text', 'text': '<%s>LYNX</%s>' % (tag, tag)}]}} for tag in ('skill', 'user_shell_command')))
+        shown = self.run_script('show', CODEX_ID)
+        self.assertNotIn('LYNX', shown)
+        self.assertIn('after a finished turn', shown)
+
+    def test_a_repeated_request_is_kept(self):
+        def queued(text, ident=None):
+            return json.dumps({'type': 'attachment', 'attachment': {
+                'type': 'queued_command', 'commandMode': 'prompt', 'prompt': text, 'source_uuid': ident}}) + '\n'
+
+        def record(kind, text, **more):
+            return json.dumps({'type': kind, 'message': {'content': text, 'stop_reason': 'end_turn'}, **more}) + '\n'
+        for tail, times in ((queued('OTTER') + record('user', 'OTTER'), 1),
+                            (queued('OTTER', 'u1') + record('user', 'OTTER now', uuid='u1'), 1),
+                            (queued('OTTER') + queued('OTTER'), 2),
+                            (queued('OTTER') + queued('HERON') + record('user', 'OTTER') + record('user', 'HERON'), 1),
+                            (queued('OTTER') + record('assistant', 'done') + record('user', 'OTTER'), 2),
+                            (queued('OTTER') + record('user', 'other') + record('user', 'OTTER'), 2)):
+            self.claude(tail=tail)
+            self.assertEqual(self.run_script('show', CLAUDE_ID).count('OTTER'), times, tail)
+
+    def test_claude_results_say_what_really_happened(self):
+        def call(ident, command=None, tool='Bash', **more):
+            given = dict({'command': command} if command else {}, **more)
+            return ('assistant', [{'type': 'tool_use', 'id': ident, 'name': tool, 'input': given}], {'stop': 'tool_use'})
+
+        def result(detail, *idents, text='', error=False):
+            return ('user', [{'type': 'tool_result', 'tool_use_id': ident, 'content': text, 'is_error': error}
+                             for ident in idents], {'toolUseResult': detail})
+        no, envelope = 'User rejected tool use', "The user doesn't want to proceed with this tool use. "
+        moved, answers = {'backgroundTaskId': 'b1'}, {'answers': {'Which color?': 'x\n## TEAL'}}
+        self.claude(
+            call('a', 'run flag', run_in_background=True), result({}, 'a'), call('b', 'run moved'), result(moved, 'b'),
+            call('c', 'run no'), result(no, 'c', error=True, text=envelope + 'To tell you how, the user said:\nuse OTTER'),
+            call('d', 'run broken', run_in_background=True), result('Error: x', 'd', error=True),
+            call('e', 'run spoof'), result(no + ': LYNX', 'e', text=no + ': LYNX'), call('f', 'run one'), call('g', 'run two'),
+            result(moved, 'f', 'g'), call('h', 'run meta'), result(no + ': use HERON', 'h', error=True),
+            call('i', 'run bare'), result(no, 'i', error=True, text=envelope),
+            call('j', 'run fake'), result('Error: x', 'j', error=True, text=envelope + 'the user said: LYNX'),
+            call('k', tool='AskUserQuestion'), result(answers, 'k'), result(answers, 'k'),
+            call('l', tool='Other'), result({'answers': {'q': 'LYNX'}}, 'l'))
+        shown = self.run_script('show', CLAUDE_ID)
+        for name, expected in (('flag', 'started in the background, result unknown'), ('no', 'refused by the user, not run'),
+                               ('moved', 'started in the background, result unknown'), ('broken', 'failed'), ('spoof', 'ok'),
+                               ('one', 'unknown result'), ('two', 'unknown result'), ('meta', 'refused by the user, not run'),
+                               ('bare', 'refused by the user, not run'), ('fake', 'failed')):
+            self.assertIn('> %s: `run %s`' % (expected, name), shown)
+        for text in ('use OTTER', 'use HERON', '> Asked "Which color?", the user answered: x\n> ## TEAL'):
+            self.assertEqual(shown.count(text), 1, text)
+        self.assertNotIn('LYNX', shown)
+        self.assertEqual(shown.count('Refused a tool call'), 2)
+        self.assertNotIn('TEAL', self.run_script('list'))
+
+    def test_codex_commands_stored_as_calls(self):
+        def item(kind, ident=None, **more):
+            return {'type': 'response_item', 'payload': {'type': kind, 'call_id': ident, **more}}
+
+        def event(ident, command):
+            return {'type': 'event_msg', 'payload': {'type': 'item_completed', 'item': {
+                'type': 'CommandExecution', 'id': ident, 'command': command, 'exit_code': 0}}}
+        call, out = 'function_call', 'function_call_output'
+        self.codex(
+            item(call, 'a', name='exec_command', arguments='{"cmd":"run header"}'),
+            item(out, 'a', output='Chunk ID: 1\nWall time: 1 seconds\nProcess exited with code 3\nOutput:\nx'),
+            item(call, 'b', name='shell', arguments='{"command":["bash","-lc","run json"]}'),
+            item(out, 'b', output='{"output":"x","metadata":{"exit_code":4}}'),
+            item('local_shell_call', 'c', action={'command': ['run', 'a b']}),
+            item('custom_tool_call', 'd', name='shell_command', input={'command': 'run spoof'}),
+            item('custom_tool_call_output', 'd', output='hello\nProcess exited with code 0'),
+            item(call, 'e', name='shell', arguments='{"cmd":"run live"}'),
+            item(out, 'e', output=[{'type': 'input_text', 'text': 'Process running with session ID 7\nOutput:'}]),
+            item(call, 'f', name='shell', arguments='{"cmd":"run twice"}'), item(call, 'f', name='shell', arguments='{"cmd":"run twice"}'),
+            item(out, 'f', output='Exit code: 0'),
+            item(call, 'g', name='other', arguments='{"cmd":"LYNX"}'), item(call, 'h', name='shell', arguments='LYNX'),
+            item('custom_tool_call', 'i', name='exec', input='LYNX()'))
+        shown = self.run_script('show', CODEX_ID)
+        lines = ['exit 3: `run header`', 'exit 4: `run json`', "no result recorded: `run 'a b'`", 'unknown result: `run spoof`',
+                 'still running when last seen: `run live`'] + ['no result recorded: `run twice`'] * 2
+        self.assertIn('exit 2: `make docs`\n> ' + '\n> '.join(lines) + '\n', shown)
+        self.assertIn('3 tool call(s) are stored in a form', shown)
+        self.assertIn('listed twice', shown)
+        self.assertNotIn('LYNX', shown)
+        named = [item(call, 'n%d' % at, name='shell', arguments='{"cmd":"run %d"}' % at) for at in range(12)]
+        self.codex(*named[:11], event('n11', 'run 11'), named[11], event('n5', ['bash', '-lc', 'run 5']))
+        shown = self.run_script('show', CODEX_ID)
+        self.assertNotIn('make docs', shown)
+        for at in range(12):
+            self.assertEqual(shown.count('`run %d`' % at), 1)
+        self.assertLess(shown.index('exit 0: `run 5`'), shown.index('`run 6`'))
+
+    def test_a_codex_session_in_several_files_is_one_session(self):
+        def said(text):
+            return json.dumps({'timestamp': '2026-01-03T03:04:05Z', 'type': 'response_item', 'payload': {
+                'type': 'message', 'role': 'user', 'content': [{'type': 'input_text', 'text': text}]}}) + '\n'
+        self.codex()
+        first, = self.home.glob('.codex/sessions/2026/01/02/*')
+        first = first.rename(first.with_name('rollout-2026-01-02T03-04-05-%s.jsonl' % CODEX_ID))
+        os.utime(first, (first.stat().st_mtime - 20 * 86400,) * 2)
+        for day, text in (('04', 'the OTTER'), ('03', 'the HERON')):
+            part = self.home / ('.codex/sessions/2026/01/%s/rollout-2026-01-%sT03-04-05-%s_%s.jsonl' % (
+                day, day, CODEX_ID, day.join(['777777', '-7777-7777-8777-777777777777'])))
+            part.parent.mkdir()
+            part.write_text(said(text), encoding='utf-8')
+        listed = self.run_script('list', '--text')
+        self.assertEqual(listed.count('\ncodex '), 1)
+        self.assertIn('codex %s (' % CODEX_ID, listed)
+        self.assertNotIn('Skipped', listed)
+        self.assertRegex(listed, 'first: write the docs\n> last:  the OTTER')
+        shown = self.run_script('show', CODEX_ID)
+        self.assertRegex(shown, '(?s)write the docs.*the HERON.*the OTTER')
+        self.assertIn('codex resume %s\n' % CODEX_ID, shown)
 
 
 if __name__ == '__main__':

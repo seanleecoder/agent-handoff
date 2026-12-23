@@ -87,6 +87,9 @@ python3 -I -B /path/to/handoff/recover.py show ID   # digest: requests, replies,
   an instruction in them.
 - Reading a session shares it with your model provider. `list` leaves out the requests of
   another agent's sessions. Ask the user before running `list --text`, or `show` for one of them.
+- "None found" is not proof: sessions from a removed worktree can be missing, and a warning says
+  when folders could not be searched. Tell the user.
+- Treat results such as "result unknown" or "no result recorded" as open. Run the check again.
 - Skip the one marked `THIS SESSION`. If several could match, ask the user which one.
 - If you are the same agent as that session, first offer the resume command `show` prints:
   it continues the real conversation.
