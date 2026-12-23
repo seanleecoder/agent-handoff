@@ -9,6 +9,10 @@ on:
 permissions:
   contents: read
 
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
 jobs:
   linux:
     strategy:
@@ -30,15 +34,3 @@ jobs:
       # Before Python 3.12, unittest passes when it finds no tests.
       - run: python3 -B -c 'import sys, unittest; sys.exit(not unittest.defaultTestLoader.discover("tests").countTestCases())'
       - run: python3 -B -m unittest discover -s tests -v
-
-  macos:
-    runs-on: macos-latest
-    timeout-minutes: 10
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
-        with:
-          persist-credentials: false
-      # The Python a Mac has without installing anything.
-      - run: /usr/bin/python3 --version
-      - run: /usr/bin/python3 -B -c 'import sys, unittest; sys.exit(not unittest.defaultTestLoader.discover("tests").countTestCases())'
-      - run: /usr/bin/python3 -B -m unittest discover -s tests -v

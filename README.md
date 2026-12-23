@@ -93,4 +93,7 @@ real GitHub and GitLab servers is not tested either.
 python3 -B -m unittest discover -s tests
 ```
 
+CI runs them on Linux. GitHub often has no macOS runner free, so before a release start the
+`macos` workflow by hand, or run them on a Mac with `/usr/bin/python3`.
+
 [MIT license](LICENSE).
