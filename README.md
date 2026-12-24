@@ -185,10 +185,12 @@ python3 -B poc/two_devices.py down        # ends the agents
 - **Which repositories:** run `pickup.py add --scope personal` in each one, on both devices. Sessions
   of any other repository stay on their device: they are not listed, opened or copied from the other
   one. Before a copy is sent, the other device is asked whether it allows that repository. If only one
-  device allows a repository, the other one is not told its name, only how many sessions are not
-  shown. After you take a permission back, copies you already have are hidden too, until they expire.
-  A connection that is already open stays open. This limits only `pickup.py`: whoever can use `ssh`
-  can still do anything there.
+  device allows a repository, the other one is not sent its name, only how many sessions are not
+  shown. The devices compare codes that are new for each question. This is no protection against a
+  device you do not trust: with such a code it could test names that it guesses.
+  After you take a permission back, copies you already have are hidden too, until they expire. A
+  connection that is already open stays open. This limits only `pickup.py`: whoever can use `ssh` can
+  still do anything there.
 - **Which remote** identifies the repository is what you name with `add --remote`, else the default
   of `relay.py`. Worktrees use the setting of their main checkout.
 - Copies are made for Claude Code and Codex. Antigravity and Grok Build sessions can only be opened
@@ -198,8 +200,16 @@ python3 -B poc/two_devices.py down        # ends the agents
   sessions. No settings file is changed.
 - **Some options of the agents are refused** by `pickup.py new`. `--settings`, `--safe-mode` and
   `--bare` of Claude Code and `-c notify=...` of Codex would turn these hooks off. `-C` of Codex,
-  `--cwd` of Grok Build and `--project` of Antigravity would make the agent work in another place than
-  the one that is shared.
+  `--cwd` of Grok Build, `--project` of Antigravity and `--worktree` of Claude Code would make the agent
+  work in another place than the one that is shared: make that worktree first and start there.
+- **`resume`, `fork` and `agents` of Codex are refused too,** even for a conversation of the same
+  repository, because they can show one from another. If a prompt is just such a word, put `--` before
+  it. This is about how an agent is started. What you open inside a running agent, the other device sees
+  too.
+- **Opening a copy again** goes to the agent that already runs in its worktree, also after `/clear`. If
+  you started another one there yourself, end that one first.
+- **`tmux` with a socket of its own** (`tmux -L` or `-S`): the other device looks only at the default
+  one. `pickup.py` warns you, and `env -u TMUX` in front of the command starts the session there.
 - **Interrupted turns** of Claude Code are copied too and marked as incomplete. This needs version
   2.1.335 or later: tried with 2.1.334, it reported nothing after Esc, so update it. A turn whose end
   no agent reports makes no copy until the next turn ends: an interrupted one in Codex, or a crash.
@@ -212,10 +222,13 @@ python3 -B poc/two_devices.py down        # ends the agents
   connection, waiting copies are held back until you send each with `pickup.py sync --rebind ID`.
 - The receiving device keeps the newest copy of each session, and one you opened. `pickup.py`
   removes them 14 days after they arrived, the next time it runs. Worktrees and sessions made from
-  them stay.
+  them stay. Which copy is newer is a number that the sending device counts up, not the time, so a
+  clock that was set back does no harm. If its folder `~/.local/state/agent-relay` is lost, it goes on
+  from the time of day.
 
 For two real devices, run this on each, with the names swapped. Both need the same version, so update
-them together. Otherwise they say so and share nothing:
+them together. Otherwise they say so and share nothing. Agents that were already running go on, but
+restart them to get every fix:
 
 ```sh
 python3 -B relay/pickup.py setup --name phone --peer laptop --remote "python3 -I -B PATH/pickup.py"

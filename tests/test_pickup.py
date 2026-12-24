@@ -12,6 +12,7 @@ import tempfile
 import time
 import unittest
 from unittest import mock
+import uuid
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path[:0] = [str(ROOT / 'poc'), str(ROOT / 'relay')]
@@ -136,6 +137,9 @@ class Pickup(unittest.TestCase):
         self.sees(device, name, 'READY 0')
         return name
 
+    def rename(self, name, new):
+        subprocess.run(['tmux', 'rename-session', '-t', '=' + name, new], env=self.env['laptop'], check=True)
+
     def screen(self, device, name):
         return subprocess.run(['tmux', 'capture-pane', '-p', '-t', '=%s:' % name], env=self.env[device],
                               capture_output=True, encoding='utf-8').stdout
@@ -161,8 +165,8 @@ class Pickup(unittest.TestCase):
             for path in sorted(pack.rglob('*')):
                 if path.is_file():
                     archive.add(path, '%s/%s' % (name or pack.name, path.relative_to(pack)))
-        done = subprocess.run([str(self.root / 'phone/pickup'), 'receive', '--protocol', '3', '--from', 'laptop'],
-                              input=stream.getvalue(), capture_output=True)
+        done = subprocess.run([str(self.root / 'phone/pickup'), 'receive', '--protocol', pickup.PROTOCOL, '--from',
+                               'laptop'], input=stream.getvalue(), capture_output=True)
         self.assertEqual(done.returncode, code, done.stderr)
         return done.stderr.decode()
 
@@ -175,10 +179,13 @@ class Pickup(unittest.TestCase):
         self.say('laptop', name, 'ask')
         self.sees('laptop', name, 'ALLOW?')
         self.assertRegex(self.pickup('phone'), r'1  laptop: demo-claude  \[needs you\]')
+        self.rename(name, 'fix | login')
+        name = 'fix | login'
+        self.assertIn('1  laptop: fix | login  [needs you]', self.pickup('phone'))
         # The phone's own terminal is a tmux pane here, so that the test can type into it.
         viewer = dict(self.env['phone'], TMUX_TMPDIR=str(self.root))
         self.addCleanup(subprocess.run, ['tmux', 'kill-server'], env=viewer)
-        subprocess.run(['tmux', 'new-session', '-d', '-s', 'viewer', 'env -u TMUX %s open %s'
+        subprocess.run(['tmux', 'new-session', '-d', '-s', 'viewer', 'env -u TMUX %s open "%s"'
                         % (self.root / 'phone/pickup', name)], env=viewer, check=True)
 
         def viewed():
@@ -204,7 +211,9 @@ class Pickup(unittest.TestCase):
         status = self.git('laptop', 'status', '--porcelain')
         self.say('laptop', name, 'one')
         pack = self.until(lambda: self.packs('phone'), 'the copy')[-1]
+        self.rename(name, 'x y')
         self.assertNotIn('copy', self.pickup('phone'))  # Its original can be opened.
+        self.rename('x y', name)
         (self.root / 'laptop/off').touch()
         listed = self.pickup('phone')
         self.assertIn('laptop: %s  [copy, 0 min old]' % name, listed)
@@ -228,11 +237,31 @@ class Pickup(unittest.TestCase):
     def test_only_repositories_allowed_on_both_devices_are_shown_and_copied(self):
         name = self.new('laptop')
         self.assertIn('laptop: %s  [' % name, self.pickup('phone'))
-        ours = json.dumps([pickup.key('file:%s/demo.git' % self.root, 'personal')])
-        self.assertEqual(json.loads(self.pickup('laptop', 'sessions', '--protocol', '3', input='')),
-                         {'protocol': '3', 'sessions': [], 'hidden': 1})
-        row = json.loads(self.pickup('laptop', 'sessions', '--protocol', '3', input=ours))['sessions'][0]
-        direct = ['attach', '--protocol', '3', '--repo', row['repo'], '--scope', 'personal', '--instance']
+        repo, nonce = 'file:%s/demo.git' % self.root, 'ab' * 16
+        ours, others = [json.dumps({'nonce': nonce, 'keys': [pickup.key(nonce, repo, scope)]})
+                        for scope in ('personal', 'work')]
+        self.assertNotEqual(pickup.key('cd' * 16, repo, 'personal'), pickup.key(nonce, repo, 'personal'))
+        ask = ['sessions', '--protocol', pickup.PROTOCOL]
+        self.assertEqual(json.loads(self.pickup('laptop', *ask, input=others)),
+                         {'protocol': pickup.PROTOCOL, 'sessions': [], 'hidden': 1})
+        for wrong in ('', '[]', '{"nonce": "x", "keys": []}', ours.replace(nonce, 'cd' * 8)):
+            self.assertNotIn(name, self.pickup('laptop', *ask, input=wrong, code=1))
+        self.pickup('laptop', 'sessions', '--protocol', '3', input=ours, code=2)
+        with mock.patch.dict(os.environ, self.env['phone'], clear=True), \
+                mock.patch.object(pickup.os, 'execvp', side_effect=SystemExit) as attached:
+            shown = pickup.overview()[0][0]
+            with self.assertRaises(SystemExit):
+                pickup.go(shown, False)
+            attached.assert_called_once()
+            before = pickup.config()
+            for changed in ({'peer': 'other'}, {'ssh': 'ssh -4'}):  # While the list was on the screen.
+                pickup.write(pickup.config_path(), dict(before, **changed))
+                with self.assertRaisesRegex(pickup.Problem, 'was changed'):
+                    pickup.go(shown, False)
+            pickup.write(pickup.config_path(), before)
+            attached.assert_called_once()
+        row = json.loads(self.pickup('laptop', 'sessions', '--protocol', pickup.PROTOCOL, input=ours))['sessions'][0]
+        direct = ['attach', '--protocol', pickup.PROTOCOL, '--repo', row['repo'], '--scope', 'personal', '--instance']
         self.assertIn('that session has ended', self.pickup('laptop', *direct, '0' * 16, code=1))
         self.pickup('laptop', 'attach', name, code=2)
         self.pickup('laptop', 'sessions', code=2)
@@ -240,7 +269,7 @@ class Pickup(unittest.TestCase):
         subprocess.run(['tmux', 'new-session', '-d', '-s', 'other', '-c', str(self.root / 'laptop/demo'), 'sleep 60',
                         ';', 'set-option', '-t', '=other:', '@pickup_harness', 'claude'], env=self.env['laptop'],
                        check=True)
-        self.assertNotIn('other', self.pickup('laptop', 'sessions', '--protocol', '3', input=ours))
+        self.assertNotIn('other', self.pickup('laptop', 'sessions', '--protocol', pickup.PROTOCOL, input=ours))
         self.relay('laptop', 'allow', '--scope', 'work')
         self.say('laptop', name, 'secret work')
         self.assertIn('only on this device: ', self.pickup('laptop'))
@@ -304,6 +333,30 @@ class Pickup(unittest.TestCase):
         self.say('laptop', name, 'two')
         self.until(lambda: re.search('waiting to be sent: (?!cannot)', self.pickup('laptop')), 'a failed delivery')
         self.assertRegex(self.pickup('laptop'), r'! changes to these files are not in the pack.*calc\.py')
+        with mock.patch.dict(os.environ, self.env['laptop'], clear=True):
+            pack = sorted(path for path in pickup.state('outbox').glob('*/*') if path.is_dir())[-1]
+            rules, settings_before = pickup.relay.config_path(), pickup.config()
+            allowed = rules.read_text()
+            for change in (lambda: rules.write_text(allowed.replace('"personal": true', '"personal": false')),
+                           lambda: pickup.write(pickup.config_path(), dict(settings_before, peer='other'))):
+                asked = []
+
+                def answer(_, limit, args, feed=None):
+                    asked.append(args[0])
+                    change()  # While the other device is thinking about its answer.
+                    return b'', ''
+                with mock.patch.object(pickup, 'told', answer):
+                    self.assertRegex(pickup.deliver(pack, pack.parent.name), '^held back: ')
+                self.assertEqual(asked, ['accept'])
+                rules.write_text(allowed)
+                pickup.write(pickup.config_path(), settings_before)
+        # An ID that is none must not become part of a path.
+        for ident in (str(self.root / 'kept'), '../../../../kept'):
+            (self.root / 'kept').write_text('as it was')
+            self.pickup('laptop', 'send', '--harness', 'claude', '--session', ident, '--folder', '/', '--name', 'x',
+                        '--instance', 'x', '--after=', code=1)
+            self.assertEqual((self.root / 'kept').read_text(), 'as it was')
+        shutil.copytree(pack, pack.parents[1] / 'no-session' / pack.name)
         (self.root / 'phone/off').unlink()
         used.unlink()
         self.relay('laptop', 'deny')
@@ -312,6 +365,7 @@ class Pickup(unittest.TestCase):
         self.pickup('laptop', *ssh, settings['ssh'])
         held = self.pickup('laptop', 'sync', code=1)
         self.assertIn('meant for another connection', held)
+        self.assertNotIn('not the pack', held)
         self.assertFalse(used.exists())
         ident = pickup.relay.PACK.search(held)[0]
         self.assertIn('1 sent', self.pickup('laptop', 'sync', '--rebind', ident))
@@ -348,10 +402,27 @@ class Pickup(unittest.TestCase):
         damaged = pack.with_name('20260101-000000-abcd')
         shutil.copytree(pack, damaged)
         (damaged / 'code.bundle').write_text('damaged')
-        newer = '20990101-000000-abcd'
-        (source / 'manifest.json').write_text(json.dumps(dict(manifest, id=newer)))
-        self.receive(source, newer, [b'{"name": "from-laptop", "partial": true}'])
-        self.assertEqual([path.name for path in self.packs('phone')], [damaged.name, newer])
+        # The clock of the laptop was set back, so the ID of a newer copy looks older.
+        first, newer = json.loads(pickup.beside(pack).read_text())['number'], '20200101-000000-abcd'
+
+        def arrives(ident, code=0, **notes):
+            (source / 'manifest.json').write_text(json.dumps(dict(manifest, id=ident)))
+            return self.receive(source, ident, [json.dumps(dict(notes, name='from-laptop')).encode()], code=code)
+        arrives(newer, number=first + 2, partial=True)
+        arrives('20990101-000000-abcd', number=first + 1)  # Had waited there, and was sent later.
+        arrives('20990101-000000-abce')  # From an earlier version.
+        self.assertIn('has the same number', arrives('20990101-000000-abcf', number=first + 2, code=1))
+        arrives('20990101-000000-abcf', number=0, code=1)
+        self.assertEqual([path.name for path in self.packs('phone')], [newer, damaged.name])
+        with mock.patch.dict(os.environ, self.env['laptop'], clear=True):
+            session = manifest['session']
+            began = next(row['began'] for row in pickup.live())
+            self.assertTrue(0 < int(began) < time.clock_gettime_ns(time.CLOCK_MONOTONIC))  # Not the time of day.
+            with mock.patch.object(pickup.time, 'time', lambda: 5):
+                self.assertEqual([pickup.next_number(session), pickup.next_number(session)], [first + 1, first + 2])
+            (pickup.state('numbers') / (session + '.json')).write_text('"x"')
+            with self.assertRaisesRegex(pickup.Problem, 'is damaged'):
+                pickup.next_number(session)
         (self.root / 'laptop/off').touch()
         listed = self.pickup('phone')
         self.assertIn('ignored a damaged copy', listed)
@@ -370,7 +441,26 @@ class Pickup(unittest.TestCase):
 
         def leave():
             subprocess.run(['tmux', 'kill-server'], env=self.env['phone'], check=True)
+        def agents():
+            return subprocess.run(['tmux', 'list-sessions', '-F', '#{session_name}'], env=self.env['phone'],
+                                  capture_output=True, encoding='utf-8').stdout.split()
         self.pickup('phone', 'open', '--detached', name)
+        # After /clear the same agent has another conversation.
+        subprocess.run(['tmux', 'set-option', '-t', '=%s:' % agents()[0], '@pickup_session', str(uuid.uuid4())],
+                       env=self.env['phone'], check=True)
+        self.assertNotIn('opened before', self.pickup('phone'))
+        self.assertIn(agents()[0], self.pickup('phone', 'open', '--detached', name))
+        self.assertEqual(len(agents()), 1)
+        leave()
+        both = [subprocess.Popen([str(self.root / 'phone/pickup'), 'open', '--detached', name],
+                                 stdout=subprocess.DEVNULL) for _ in range(2)]
+        self.assertEqual([one.wait(60) for one in both], [0, 0])
+        self.assertEqual(len(agents()), 1)
+        leave()
+        with mock.patch.dict(os.environ, self.env['phone'], clear=True):
+            pickup.start('claude', str(work), [])  # By hand, so it is not the agent of the copy.
+        self.assertIn('already works in', self.pickup('phone', 'open', '--detached', name, code=1))
+        self.assertEqual(len(agents()), 1)
         leave()
         self.relay('phone', 'deny')
         listed = self.pickup('phone')
@@ -378,7 +468,7 @@ class Pickup(unittest.TestCase):
         self.assertNotIn(name, listed)
         self.pickup('phone', 'open', '--detached', name, code=1)
         with mock.patch.dict(os.environ, self.env['phone'], clear=True):
-            copy = {'opened': {'folder': str(work), 'session': 'x'}, 'harness': 'claude', 'scope': 'personal',
+            copy = {'device': 'laptop', 'name': pack.name, 'harness': 'claude', 'scope': 'personal',
                     'repo': 'file:%s/demo.git' % self.root, 'warnings': []}
             with self.assertRaisesRegex(pickup.Problem, 'no longer allowed here'):  # While the list was shown.
                 pickup.open_copy(copy, True)
@@ -445,14 +535,33 @@ class Pickup(unittest.TestCase):
                 ('claude', ['--safe-mode'], 'no copies'), ('claude', ['--bare'], 'no copies'),
                 ('codex', ['-c', 'notify=[]'], 'no copies'), ('codex', ['-c "notify" = []'], 'no copies'),
                 ('codex', ['--config=notify=[]'], 'no copies'), ('codex', ['resume', '-C', '/x'], 'another place'),
+                ('codex', ['resume', '--all'], 'another repo'), ('codex', ['-m', 'x', 'fork', 'y'], 'another repo'),
+                ('codex', ['agents'], 'another repo'), ('claude', ['--worktree'], 'another place'),
+                ('claude', ['--worktree=x'], 'another place'), ('claude', ['-w', 'x'], 'another place'),
+                ('claude', ['-wx'], 'another place'), ('claude', ['-pw'], 'another place'),
                 ('codex', ['-C/x'], 'another place'), ('codex', ['--cd=/x'], 'another place'),
                 ('grok', ['--cwd', '/x'], 'another place'), ('antigravity', ['--project', 'x'], 'another place')):
             with self.subTest(args), self.assertRaisesRegex(pickup.Problem, why):
                 pickup.refuse(harness, args)
         for harness, args in (('claude', ['--', '--settings']), ('claude', ['-c', '--setting-sources', 'user']),
-                              ('codex', ['-c', 'model=x', 'notify=1']), ('codex', ['--color', 'x', '-c', 'x=notify='])):
+                              ('claude', ['-n', 'w', '-rw', 'resume']), ('codex', ['--', 'resume']),
+                              ('codex', ['resume the work']), ('codex', ['-c', 'model=x', 'notify=1']),
+                              ('codex', ['--color', 'x', '-c', 'x=notify='])):
             pickup.refuse(harness, args)
         self.assertIn('another place', self.pickup('laptop', 'new', 'codex', '-C', '/', code=1))
+        self.assertIn('another repository', self.pickup('laptop', 'new', 'codex', 'resume', '--last', code=1))
+        self.assertIn('no sessions', self.pickup('laptop'))
+        usual, given = 'tmux-%d/default,1,0' % os.getuid(), {'TMUX_TMPDIR': str(self.root)}
+        for env, fine in (({}, True), ({'TMUX': '/tmp/' + usual}, True), ({'TMUX': '/a,b/' + usual}, True),
+                          (dict(given, TMUX='%s/%s' % (self.root, usual)), True),
+                          (dict(given, TMUX='/tmp/' + usual), False), ({'TMUX': '/tmp/mine,1,0'}, False),
+                          ({'TMUX': '/tmp/tmux-%d/work,1,0' % os.getuid()}, False)):
+            with self.subTest(env), mock.patch.dict(os.environ, env, clear=True):
+                self.assertEqual(pickup.own_socket() == '', fine)
+        path = self.root / 'laptop/env.json'
+        path.write_text(json.dumps(dict(self.env['laptop'], TMUX=str(self.root / 'mine') + ',1,0')))
+        self.assertIn('a tmux with a socket of its own', self.pickup('laptop'))
+        path.write_text(json.dumps(self.env['laptop']))
         self.assertIn('\U0001f600\\u007f', notify)
         if sys.version_info >= (3, 11):
             import tomllib
@@ -498,7 +607,7 @@ class Pickup(unittest.TestCase):
                 info = tarfile.TarInfo(entry)
                 info.size = 2
                 archive.addfile(info, io.BytesIO(b'{}'))
-            done = subprocess.run([str(self.root / 'phone/pickup'), 'receive', '--protocol', '3', '--from',
+            done = subprocess.run([str(self.root / 'phone/pickup'), 'receive', '--protocol', pickup.PROTOCOL, '--from',
                                    'laptop'], input=stream.getvalue(), capture_output=True)
             self.assertEqual(done.returncode, 1, entry)
         self.assertEqual(self.packs('phone'), kept)
