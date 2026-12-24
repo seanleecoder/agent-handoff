@@ -43,12 +43,15 @@ SELF = [sys.executable, '-I', '-B', str(Path(__file__).resolve())]
 RELAY = [sys.executable, '-I', '-B', str(Path(__file__).resolve().parent / 'relay.py')]
 PROGRAMS = {'claude': 'claude', 'codex': 'codex', 'antigravity': 'agy', 'grok': 'grok'}
 COPIED = ('claude', 'codex')
-PROTOCOL = '2'  # Of what two devices say to each other. Both need the same.
+PROTOCOL = '3'  # Of what two devices say to each other. Both need the same.
 NAME = re.compile(r'[A-Za-z0-9][A-Za-z0-9_-]{0,80}')
 INSTANCE = re.compile(r'[0-9a-f]{16}')
 FIELDS = ('name', 'harness', 'session', 'state', 'folder', 'repo', 'scope', 'instance')
 # Where agents, tmux and this script keep their things. None of these is a secret.
 PLACES = ('XDG_CONFIG_HOME', 'XDG_STATE_HOME', 'TMUX_TMPDIR', 'CLAUDE_CONFIG_DIR', 'CODEX_HOME')
+# Options of an agent that "new" refuses, because without a word they would take something away from this script.
+ELSEWHERE = {'codex': r'-C|--cd(=|$)', 'grok': r'--cwd(=|$)', 'antigravity': r'--?project(=|$)'}
+NO_HOOKS = {'claude': r'--(settings|safe-mode|bare)(=|$)'}
 KEEP = 14 * 86400  # Seconds a received copy is kept.
 LARGEST = 2 * 1024 ** 3
 DETAILS = 'pickup.json'  # Travels beside a pack: what to show, never where it was meant to go.
@@ -163,18 +166,31 @@ def clone_of(repo):
 
 # --- the other device ------------------------------------------------------
 
+def words(command):
+    try:
+        found = shlex.split(command)
+    except ValueError as error:
+        raise Problem('cannot read the ssh command %s: %s' % (one_line(command), error))
+    if not found:
+        raise Problem('the ssh command is empty')
+    return found
+
+
 def ssh(settings, *args, terminal=False):
     if not settings.get('peer'):
         raise Problem('no other device is set up; see pickup.py setup --help')
     options = ['-t'] if terminal else ['-o', 'BatchMode=yes']
-    return [*shlex.split(settings.get('ssh', 'ssh')), *options, '-o', 'ConnectTimeout=3', settings['peer'],
+    return [*words(settings.get('ssh', 'ssh')), *options, '-o', 'ConnectTimeout=3', settings['peer'],
             '%s %s' % (settings['remote'], shlex.join([args[0], '--protocol', PROTOCOL, *args[1:]]))]
 
 
 def supervised(command, limit, feed=None):
     """(exit code, output, errors, problem) of a command that may hang at any point. It never outlives the limit."""
-    process = subprocess.Popen(command, stdin=subprocess.PIPE if feed else subprocess.DEVNULL, stdout=subprocess.PIPE,
-                               stderr=subprocess.PIPE, start_new_session=True)
+    try:
+        process = subprocess.Popen(command, stdin=subprocess.PIPE if feed else subprocess.DEVNULL,
+                                   stdout=subprocess.PIPE, stderr=subprocess.PIPE, start_new_session=True)
+    except OSError as error:
+        return 127, b'', '', 'cannot start ssh: %s' % error
     deadline, kept, failed = time.monotonic() + limit, {}, []
 
     def drain(name, stream, most):
@@ -221,21 +237,55 @@ def stop(process):
             process.wait(3)
 
 
-def ask_peer(settings):
-    """(sessions, None) or (None, why not)."""
-    code, output, errors, problem = supervised(ssh(settings, 'sessions'), ANSWER)
-    if problem or code:
-        if code == 2 and not problem:
-            return None, 'pickup.py there is another version; update both devices'
-        return None, problem or one_line(errors.split('\n')[-1]) or 'exit %d' % code
+def told(settings, limit, args, feed=None):
+    """(output, '') of a command on the other device, or ('', why it failed)."""
+    code, output, errors, problem = supervised(ssh(settings, *args), limit, feed)
+    if not code and not problem:
+        return output, ''
+    if problem.startswith('no answer'):
+        return '', problem
+    if code == 2:  # It did not know the protocol, the command or an option.
+        return '', 'pickup.py there is another version; update both devices'
+    return '', (one_line(errors.split('\n')[-1]) or problem or 'exit %d' % code)[:300]
+
+
+def key(repo, scope):
+    """Stands for a permission. A device that does not have the same one learns nothing from it but that."""
+    return hashlib.sha256(('%s\0%s' % (scope, repo)).encode('utf-8', 'replace')).hexdigest()
+
+
+def keys():
+    """All that is allowed on this device now."""
     try:
+        rules = relay.load()
+    except Problem:
+        return set()
+    return {key(repo, scope) for repo, scope in rules['repos'].items() if rules['scopes'][scope]}
+
+
+def ask_peer(settings):
+    """(sessions, how many more it has that are not allowed here, '') or ([], 0, why not)."""
+    try:
+        mine = json.dumps(sorted(keys())).encode()
+        output, problem = told(settings, ANSWER, ['sessions'], lambda stream: stream.write(mine))
+        if problem:
+            return [], 0, problem
         answer = json.loads(output)
         if answer['protocol'] != PROTOCOL:
             raise ValueError
-        found = [{key: one_line(str(row[key])) for key in FIELDS} for row in answer['sessions']]
+        found = [{name: one_line(str(row[name])) for name in FIELDS} for row in answer['sessions']]
+        hidden = int(answer['hidden'])
+    except Problem as error:
+        return [], 0, str(error)
     except (ValueError, KeyError, TypeError, RecursionError):
-        return None, 'its answer was not understood; is pickup.py the same version there?'
-    return [row for row in found if NAME.fullmatch(row['name']) and INSTANCE.fullmatch(row['instance'])], None
+        return [], 0, 'its answer was not understood; is pickup.py the same version there?'
+    return [row for row in found if NAME.fullmatch(row['name']) and INSTANCE.fullmatch(row['instance'])], hidden, ''
+
+
+def accept(args):
+    """Asked before a copy is sent, so that nothing of it leaves its device in vain."""
+    if args.key not in keys():
+        raise Problem('that repository is not allowed there with the same scope')
 
 
 def allowed_here(repo, scope):
@@ -245,11 +295,17 @@ def allowed_here(repo, scope):
         return False
 
 
+def check_allowed(row):
+    """The list can have been on the screen for a while."""
+    if not allowed_here(row['repo'], row['scope']):
+        raise Problem('%s is no longer allowed here as %s' % (one_line(row['repo']), row['scope']))
+
+
 # --- live sessions ---------------------------------------------------------
 
-def tmux(*args, ok=(0,)):
+def tmux(*args, ok=(0,), cwd=None):
     try:
-        done = subprocess.run(['tmux', *args], capture_output=True, encoding='utf-8', errors='replace')
+        done = subprocess.run(['tmux', *args], cwd=cwd, capture_output=True, encoding='utf-8', errors='replace')
     except FileNotFoundError:
         raise Problem('tmux is not installed')
     if done.returncode not in ok:
@@ -299,13 +355,16 @@ def shared(row):
         return '', one_line(str(error))
 
 
-def exported():
-    found = []
-    for row in live():
-        scope, _ = shared(row)
-        if scope:
-            found.append({key: scope if key == 'scope' else row[key] for key in FIELDS})
-    return found
+def sessions(args):
+    """Asked for by the other device. It is told only of repositories that it allows too, else just how many."""
+    try:
+        theirs = set(json.load(sys.stdin))
+    except (ValueError, TypeError, RecursionError):
+        theirs = set()
+    rows = [dict(row, scope=shared(row)[0]) for row in live()]
+    rows = [row for row in rows if row['scope']]
+    found = [{name: row[name] for name in FIELDS} for row in rows if key(row['repo'], row['scope']) in theirs]
+    print(json.dumps({'protocol': PROTOCOL, 'sessions': found, 'hidden': len(rows) - len(found)}))
 
 
 def tells_interrupts():
@@ -329,12 +388,15 @@ def agent_command(harness, name, instance, top, args):
         else:
             hook.append('--idle-ends-turn')
         hooks = {event: [{'hooks': [{'type': 'command', 'timeout': 10,
-                                     'command': shlex.join([*hook, '--on', event])}]}] for event in events}
+                                     # A failure, as when this file is gone, would block the agent.
+                                     'command': shlex.join([*hook, '--on', event]) + ' || true'}]}]
+                 for event in events}
         return ['claude', '--settings', json.dumps({'hooks': hooks}), *args]
     if harness == 'codex':
         # TOML knows no surrogate escapes, and does not allow a plain DEL.
         notify = json.dumps([*hook, '--on', 'Stop', '--event'], ensure_ascii=False).replace('\x7f', '\\u007f')
-        return ['codex', '-c', 'notify=' + notify, *args]
+        # Else "resume" offers the folder in which the session was before.
+        return ['codex', '-c', 'notify=' + notify, '-C', top, *args]
     return [PROGRAMS[harness], *args]
 
 
@@ -366,10 +428,11 @@ def start(harness, top, args, session=''):
         # tmux takes a last ";" of any argument as the end of its own command.
         command = [word[:-1] + '\\;' if word.endswith(';') else word for word in command]
         target = '=%s:' % name
-        tmux('new-session', '-d', '-s', name, '-c', top, '-x', '100', '-y', '40', '--', *command,
+        # It starts where tmux is called. The option -c would expand a "#" in the path.
+        tmux('new-session', '-d', '-s', name, '-x', '100', '-y', '40', '--', *command,
              *options(target, harness=harness, session=session, state='started', instance=instance, repo=repo,
                       time='0'),
-             ';', 'set-option', '-t', target, 'window-size', 'latest', ok=(0, 1))
+             ';', 'set-option', '-t', target, 'window-size', 'latest', ok=(0, 1), cwd=top)
     for row in live():
         if row['instance'] == instance:
             return row
@@ -391,6 +454,21 @@ def binding(settings):
     return {'peer': settings.get('peer', ''), 'way': hashlib.sha256(way.encode()).hexdigest()}
 
 
+def moved_on(args):
+    """Whether the next turn has begun. Files are packed after the transcript, so only a look afterwards tells."""
+    if args.harness != 'codex':
+        times = [int(row['time'] or 0) for row in live() if row['instance'] == args.instance]
+        return bool(args.after) and any(time > int(args.after) for time in times)
+    turn = ''  # Codex reports only the end of a turn, but its transcript has the start too.
+    with open(relay.session_files('codex', args.session)[0][-1][1], encoding='utf-8', errors='replace') as lines:
+        for line in lines:
+            if '"task_started"' in line:
+                with contextlib.suppress(ValueError, KeyError, TypeError, AttributeError, RecursionError):
+                    event = json.loads(line)['payload']
+                    turn = event.get('turn_id') if event.get('type') == 'task_started' else turn
+    return bool(args.after and turn) and turn != args.after
+
+
 def send(args):
     """Pack one session and send it. Only the newest request for a session does the work."""
     settings, request, session = config(), secrets.token_hex(8), args.session
@@ -410,17 +488,18 @@ def send(args):
                                   encoding='utf-8')
             if done.returncode:
                 raise Problem(done.stderr.strip())
+            partial = args.partial or moved_on(args) or wanted.read_text() != request
         except (Problem, OSError) as error:  # Earlier copies stay as they are.
             write(result, {'time': time.time(), 'problem': one_line(str(error))[:300], 'warnings': []})
             log('not packed %s: %s' % (session, error))
             return
         *lines, last = done.stdout.rstrip('\n').split('\n')
-        newest = Path(last)
+        newest = outbox / Path(last).name  # relay.py resolves links in the path.
         # Only that note is routine: the other device fetches those commits.
         warnings = [one_line(re.sub(r'^[A-Z]+: ', '', line))[:500] for line in lines
                     if line.startswith(('WARNING: ', 'NOTE: ')) and not line.startswith('NOTE: commits already known')]
         bound = binding(settings)
-        write(beside(newest), {'binding': bound, 'name': args.name, 'warnings': warnings[:20], 'partial': args.partial})
+        write(beside(newest), {'binding': bound, 'name': args.name, 'warnings': warnings[:20], 'partial': partial})
         for old in folders(outbox):
             if old != newest and notes(old).get('binding') == bound:
                 drop(old)
@@ -473,6 +552,10 @@ def deliver(pack, session):
     held = why_held(settings, pack, session)
     problem = 'held back: ' + held if held else ''
     if not held:
+        manifest = read(pack / 'manifest.json', {})
+        _, refused = told(settings, ANSWER, ['accept', '--key', key(manifest['repo'], manifest['scope'])])
+        problem = refused and 'waiting to be sent: ' + refused
+    if not problem:
         shown = json.dumps(details(about)).encode()
         files = [path for path in sorted(pack.rglob('*')) if path.is_file()]
 
@@ -483,12 +566,9 @@ def deliver(pack, session):
                 archive.addfile(item, io.BytesIO(shown))
                 for path in files:
                     archive.add(str(path), '%s/%s' % (pack.name, path.relative_to(pack).as_posix()), recursive=False)
-        code, _, errors, failed = supervised(ssh(settings, 'receive', '--from', settings['name']),
-                                             120 + sum(path.stat().st_size for path in files) // SLOWEST, feed)
-        if code or failed:
-            late = failed.startswith('no answer')
-            problem = 'waiting to be sent: ' + (failed if late else one_line(errors.split('\n')[-1]) or failed
-                                                or 'exit %d' % code)[:300]
+        _, failed = told(settings, 120 + sum(path.stat().st_size for path in files) // SLOWEST,
+                         ['receive', '--from', settings['name']], feed)
+        problem = failed and 'waiting to be sent: ' + failed
     write(state('sent') / (session + '.json'), {'time': time.time(), 'problem': problem, 'warnings': warnings})
     log('%s %s as %s%s' % ('not sent' if problem else 'sent', session, pack.name, problem and ': ' + problem))
     if not problem:
@@ -596,19 +676,24 @@ def copies():
         readable, problems = tidy()
     for problem in problems:
         print(one_line(problem), file=sys.stderr)
-    opened, found = read(state() / 'opened.json', {}), []
+    opened, found, hidden = read(state() / 'opened.json', {}), [], 0
     for pack, manifest, saved in reversed(readable):
+        if not allowed_here(manifest['repo'], manifest['scope']):
+            hidden += 1
+            continue
         try:
             about = details(notes(pack))
         except Problem:
             about = details({})
         age = time.time() - saved.replace(tzinfo=relay.datetime.timezone.utc).timestamp()
-        warnings = (['the agent was stopped in the middle of a turn'] if about['partial'] else []) + about['warnings']
+        warnings = (['it was made in the middle of a turn'] if about['partial'] else []) + about['warnings']
         found.append({'kind': 'copy', 'name': pack.name, 'pack': pack, 'device': pack.parent.name,
                       'source': about['name'], 'harness': manifest['harness'], 'repo': manifest['repo'],
-                      'session': manifest['session'], 'opened': opened.get(pack.name), 'warnings': warnings,
-                      'folder': manifest['repo'],
+                      'scope': manifest['scope'], 'session': manifest['session'], 'opened': opened.get(pack.name),
+                      'warnings': warnings, 'folder': manifest['repo'],
                       'state': '%s, %s old' % ('opened before' if pack.name in opened else 'copy', ago(age))})
+    if hidden:
+        print('%d received copies not shown: their repository is not allowed here any more' % hidden, file=sys.stderr)
     return found
 
 
@@ -666,12 +751,12 @@ def open_copy(copy, detached):
         known = unpack(copy)
         if copy['warnings'] and not detached and sys.stdin.isatty() and sys.stdout.isatty():
             input('This copy is not complete, see above. Press Enter to continue. ')
+    check_allowed(copy)
     for row in live():
         if row['session'] == known['session']:
             return row
-    resume = ['--resume', known['session']] if copy['harness'] == 'claude' \
-        else ['resume', '-C', known['folder'], known['session']]  # Else it offers the folder of the other device.
-    return start(copy['harness'], known['folder'], resume, known['session'])
+    return start(copy['harness'], known['folder'],
+                 ['--resume' if copy['harness'] == 'claude' else 'resume', known['session']], known['session'])
 
 
 # --- commands --------------------------------------------------------------
@@ -689,13 +774,14 @@ def overview():
     for row in rows:
         row['private'] = shared(row)[1]
     if settings.get('peer'):
-        theirs, problem = ask_peer(settings)
+        theirs, more, problem = ask_peer(settings)
         if problem:
             remarks.append('%s is not reachable (%s)' % (settings['peer'], problem))
-        fits = [row for row in theirs or () if allowed_here(row['repo'], row['scope'])]
-        if len(fits) < len(theirs or ()):
+        fits = [row for row in theirs if allowed_here(row['repo'], row['scope'])]
+        more += len(theirs) - len(fits)
+        if more:
             remarks.append('%d session(s) of %s not shown: their repository is not allowed here with the same scope'
-                           % (len(theirs) - len(fits), settings['peer']))
+                           % (more, settings['peer']))
         rows += [dict(row, kind='there', device=settings['peer']) for row in fits]
     running, hidden = {row['session'] for row in rows}, []
     for copy in copies():
@@ -746,11 +832,11 @@ def choose(args):
 
 
 def go(row, detached):
+    if row['kind'] != 'here':
+        check_allowed(row)
     if row['kind'] == 'there':
         if detached:
             raise Problem('a session on the other device can only be attached')
-        if not allowed_here(row['repo'], row['scope']):  # The list can have been on the screen for a while.
-            raise Problem('%s is no longer allowed here as %s' % (row['repo'], row['scope']))
         sys.stdout.flush()
         command = ssh(config(), 'attach', '--repo', row['repo'], '--scope', row['scope'], '--instance', row['instance'],
                       terminal=True)
@@ -796,7 +882,23 @@ def picks_session(args):
                for word in args)
 
 
+def refuse(harness, args):
+    args = args[:args.index('--')] if '--' in args else args
+    for word, following in zip(args, [*args[1:], '']):
+        if harness in ELSEWHERE and re.match(ELSEWHERE[harness], word):
+            raise Problem('%s would make %s work in another place than the one that is shared; run "pickup.py new" '
+                          'there instead' % (one_line(word), harness))
+        setting = re.fullmatch(r'(?s)(?:--config(?:=(.*))?|-c=?(.*))', word) if harness == 'codex' else None
+        value = setting and (setting[1] or setting[2] or following)
+        if (harness in NO_HOOKS and re.match(NO_HOOKS[harness], word)
+                or value and re.match(r'\s*["\']?notify["\']?\s*=', value)):
+            raise Problem('with %s no copies would be made, because it turns off what tells pickup.py about each turn; '
+                          'use the settings file of %s instead, or run it without pickup.py'
+                          % ('notify' if value else one_line(word), harness))
+
+
 def new(args):
+    refuse(args.harness, args.args)
     top = relay.git('rev-parse', '--show-toplevel').rstrip('\n')
     session, extra = '', args.args
     if args.harness == 'claude' and not picks_session(extra):
@@ -817,7 +919,7 @@ def next_state(event, kind, before, same, idle_ends_turn):
     """The new state of a session, or None if the event changes nothing."""
     if event == 'Notification':
         if kind == 'idle_prompt':  # Without a hook for interrupts, this is the only sign of one.
-            return PARTIAL[kind] if idle_ends_turn and before == 'working' and same else None
+            return PARTIAL[kind] if idle_ends_turn and before in ('working', 'needs you') and same else None
         return 'needs you' if kind in NEEDS_YOU else None
     if event in PARTIAL:
         return None if before == 'done' else PARTIAL[event]
@@ -851,8 +953,10 @@ def hook(args):
             if row:
                 label(row['id'] + ':', session=session, state=after, time=str(began))
         if after == 'done' or after in PARTIAL.values():
+            turn = str(event.get('turn-id') or '') if args.harness == 'codex' else str(began)
             subprocess.Popen([*SELF, 'send', '--harness', args.harness, '--session', session, '--folder', args.folder,
-                              '--name', args.name, *([] if after == 'done' else ['--partial'])],
+                              '--name', args.name, '--instance', args.instance, '--after=' + turn,
+                              *([] if after == 'done' else ['--partial'])],
                              stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
                              start_new_session=True)
     except Exception as error:
@@ -895,6 +999,8 @@ def setup(args):
     for name in (args.name, args.peer):
         if not NAME.fullmatch(name):
             raise Problem('not a device name: %s' % one_line(name))
+    if not shutil.which(words(args.ssh)[0]):
+        raise Problem('%s is not installed here' % one_line(words(args.ssh)[0]))
     write(config_path(), dict(config(), name=args.name, peer=args.peer, remote=args.remote, ssh=args.ssh))
     print('%s now looks for sessions on %s' % (args.name, args.peer))
     # ssh starts this script without the profile of a login shell, so its places have to be in the command.
@@ -939,12 +1045,13 @@ def main(argv=None):
             text='send waiting copies now')
     # Used by the other device and by the agents. An earlier version does not know --protocol, so it is refused.
     protocol = (['--protocol'], dict(required=True, choices=[PROTOCOL]))
-    command('sessions', lambda args: print(json.dumps({'protocol': PROTOCOL, 'sessions': exported()})), protocol)
+    command('sessions', sessions, protocol)
+    command('accept', accept, protocol, *need('--key'))
     command('attach', attach_shared, protocol, *need('--repo', '--scope', '--instance'))
     command('receive', receive, protocol, (['--from'], dict(required=True, dest='sender')))
     command('hook', hook, *need('--harness', '--name', '--instance', '--folder', '--on'), (['--event'], {}),
             (['--idle-ends-turn'], dict(action='store_true')))
-    command('send', send_one, *need('--harness', '--session', '--folder', '--name'),
+    command('send', send_one, *need('--harness', '--session', '--folder', '--name', '--instance', '--after'),
             (['--partial'], dict(action='store_true')))
     args = parser.parse_args(argv)
     # Without a login shell, as over ssh, macOS does not look where Homebrew installs tmux.

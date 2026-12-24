@@ -184,8 +184,11 @@ python3 -B poc/two_devices.py down        # ends the agents
   original stays as it is. If you continue both, you have two sessions; nothing merges them.
 - **Which repositories:** run `pickup.py add --scope personal` in each one, on both devices. Sessions
   of any other repository stay on their device: they are not listed, opened or copied from the other
-  one. This also holds after you take a permission back, but a connection that is already open
-  stays open. It limits only `pickup.py`: whoever can use `ssh` can still do anything there.
+  one. Before a copy is sent, the other device is asked whether it allows that repository. If only one
+  device allows a repository, the other one is not told its name, only how many sessions are not
+  shown. After you take a permission back, copies you already have are hidden too, until they expire.
+  A connection that is already open stays open. This limits only `pickup.py`: whoever can use `ssh`
+  can still do anything there.
 - **Which remote** identifies the repository is what you name with `add --remote`, else the default
   of `relay.py`. Worktrees use the setting of their main checkout.
 - Copies are made for Claude Code and Codex. Antigravity and Grok Build sessions can only be opened
@@ -193,10 +196,15 @@ python3 -B poc/two_devices.py down        # ends the agents
 - The hooks for this are given to each agent as it starts, so only sessions started with
   `pickup.py new` are listed and copied. For Codex this replaces your own `notify` setting in those
   sessions. No settings file is changed.
-- **Interrupted turns** of Claude Code are copied too and marked as incomplete. Before version
-  2.1.335 it does not report them, so they are noticed only when it reports being idle, after about
-  a minute. A turn whose end no agent reports makes no copy: an interrupted one in Codex, or a
-  crash.
+- **Some options of the agents are refused** by `pickup.py new`. `--settings`, `--safe-mode` and
+  `--bare` of Claude Code and `-c notify=...` of Codex would turn these hooks off. `-C` of Codex,
+  `--cwd` of Grok Build and `--project` of Antigravity would make the agent work in another place than
+  the one that is shared.
+- **Interrupted turns** of Claude Code are copied too and marked as incomplete. This needs version
+  2.1.335 or later: tried with 2.1.334, it reported nothing after Esc, so update it. A turn whose end
+  no agent reports makes no copy until the next turn ends: an interrupted one in Codex, or a crash.
+- **A copy is also marked as incomplete** if your next turn began before it was made, because it can
+  have half-made changes. The next copy replaces it.
 - **Warnings:** if a copy lacks something, such as ignored files, the list says so on both devices.
   You see it again before the session opens.
 - **A copy that cannot be sent waits,** and is sent by `pickup.py sync` or replaced by the one of the
@@ -206,7 +214,8 @@ python3 -B poc/two_devices.py down        # ends the agents
   removes them 14 days after they arrived, the next time it runs. Worktrees and sessions made from
   them stay.
 
-For two real devices, run this on each, with the names swapped. Both need the same version:
+For two real devices, run this on each, with the names swapped. Both need the same version, so update
+them together. Otherwise they say so and share nothing:
 
 ```sh
 python3 -B relay/pickup.py setup --name phone --peer laptop --remote "python3 -I -B PATH/pickup.py"
