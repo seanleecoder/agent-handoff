@@ -182,16 +182,31 @@ python3 -B poc/two_devices.py down        # ends the agents
 - **The other device is on:** you get the live session, also to answer a waiting approval.
 - **It is off:** you get the copy made after the last turn, as a new session in a new worktree. The
   original stays as it is. If you continue both, you have two sessions; nothing merges them.
-- Copies are made for Claude Code and Codex, and only for repositories you allow with
-  `pickup.py add --scope personal`. Both devices check the scope rules above. Antigravity and Grok
-  Build sessions can only be opened live.
+- **Which repositories:** run `pickup.py add --scope personal` in each one, on both devices. Sessions
+  of any other repository stay on their device: they are not listed, opened or copied from the other
+  one. This also holds after you take a permission back, but a connection that is already open
+  stays open. It limits only `pickup.py`: whoever can use `ssh` can still do anything there.
+- **Which remote** identifies the repository is what you name with `add --remote`, else the default
+  of `relay.py`. Worktrees use the setting of their main checkout.
+- Copies are made for Claude Code and Codex. Antigravity and Grok Build sessions can only be opened
+  live.
 - The hooks for this are given to each agent as it starts, so only sessions started with
   `pickup.py new` are listed and copied. For Codex this replaces your own `notify` setting in those
   sessions. No settings file is changed.
-- A copy that cannot be sent waits, and goes with the next turn or with `pickup.py sync`. The
-  receiving device keeps the newest copy of each session, for 14 days.
+- **Interrupted turns** of Claude Code are copied too and marked as incomplete. Before version
+  2.1.335 it does not report them, so they are noticed only when it reports being idle, after about
+  a minute. A turn whose end no agent reports makes no copy: an interrupted one in Codex, or a
+  crash.
+- **Warnings:** if a copy lacks something, such as ignored files, the list says so on both devices.
+  You see it again before the session opens.
+- **A copy that cannot be sent waits,** and is sent by `pickup.py sync` or replaced by the one of the
+  next turn. The permission is checked again before each try. After `setup` with another device or
+  connection, waiting copies are held back until you send each with `pickup.py sync --rebind ID`.
+- The receiving device keeps the newest copy of each session, and one you opened. `pickup.py`
+  removes them 14 days after they arrived, the next time it runs. Worktrees and sessions made from
+  them stay.
 
-For two real devices, run this on each, with the names swapped:
+For two real devices, run this on each, with the names swapped. Both need the same version:
 
 ```sh
 python3 -B relay/pickup.py setup --name phone --peer laptop --remote "python3 -I -B PATH/pickup.py"
@@ -199,6 +214,10 @@ python3 -B relay/pickup.py add --scope personal      # in each repository
 ```
 
 `--peer` is the name of the other device in `~/.ssh/config`, and `PATH` is where it has this folder.
+`ssh` starts the command without your shell profile. If the other device sets `XDG_CONFIG_HOME`,
+`XDG_STATE_HOME`, `TMUX_TMPDIR`, `CLAUDE_CONFIG_DIR` or `CODEX_HOME` there, put them in front, for
+example `--remote "env TMUX_TMPDIR=/some/folder python3 -I -B PATH/pickup.py"`. `setup` prints the
+right command for the device it runs on.
 
 ## Privacy
 

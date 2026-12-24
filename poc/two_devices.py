@@ -8,11 +8,13 @@
     two_devices.py down [FOLDER]    end the agents of both devices; the folder stays
 
 What is real: tmux, the agents, their sessions, packing and unpacking. What is not: ssh (see ssh.py).
-Both devices use your own home folder, so the agents are signed in and no login is copied.
+Both devices use your own home folder, so the agents are signed in and no login is copied. A login
+in an environment variable, such as an API key, is left out: sign in to the agent itself instead.
 """
 import json
 import os
 from pathlib import Path
+import re
 import shlex
 import subprocess
 import sys
@@ -20,18 +22,29 @@ import sys
 HERE = Path(__file__).resolve().parent
 PICKUP = [sys.executable, '-I', '-B', str(HERE.parent / 'relay/pickup.py')]
 DEVICES = ('laptop', 'phone')
-LEAVE = ('GIT_', 'CLAUDE', 'CODEX', 'TMUX', 'XDG_', 'AI_AGENT', 'ANTHROPIC')
+# Only what programs need to run goes into env.json. Anything else could be a login, such as a token.
+NEEDED = re.compile(r'PATH|HOME|USER|LOGNAME|SHELL|LANG|LC_[A-Z]+|TZ|TMPDIR|PREFIX|LD_PRELOAD|LD_LIBRARY_PATH|'
+                    r'BUN_OPTIONS|TERMUX_VERSION|TERMUX__(PREFIX|HOME|ROOTFS_DIR)|'
+                    r'ANDROID_(DATA|ROOT|ART_ROOT|I18N_ROOT|TZDATA_ROOT)|(DEX2OAT)?BOOTCLASSPATH')
 
 
 def run(env, cwd, *args):
     subprocess.run(args, cwd=cwd, env=env, check=True, stdout=subprocess.DEVNULL)
 
 
+def private(path, text):
+    """Nobody else can read the file at any moment, and it is never there half written."""
+    partial = path.with_name('.' + path.name)
+    with open(partial, 'x', opener=lambda name, flags: os.open(name, flags, 0o600)) as stream:
+        stream.write(text)
+    partial.replace(path)
+
+
 def up(root, home=None, path=None):
     """Returns the environment of each device. Tests pass their own home, so no real agent is used."""
     root = Path(root).resolve()
     root.mkdir(parents=True, mode=0o700)
-    plain = {name: value for name, value in os.environ.items() if not name.startswith(LEAVE)}
+    plain = {name: value for name, value in os.environ.items() if NEEDED.fullmatch(name)}
     plain.update({'HOME': str(home)} if home else {}, PATH=path or os.environ['PATH'])
     who = {'GIT_AUTHOR_NAME': 'Demo', 'GIT_AUTHOR_EMAIL': 'demo@example.org',
            'GIT_COMMITTER_NAME': 'Demo', 'GIT_COMMITTER_EMAIL': 'demo@example.org'}
@@ -43,8 +56,7 @@ def up(root, home=None, path=None):
             (folder / name).mkdir(parents=True, mode=0o700)
         env = envs[device] = dict(plain, XDG_CONFIG_HOME=str(folder / 'config'), XDG_STATE_HOME=str(folder / 'state'),
                                   TMUX_TMPDIR=str(folder / 'tmux'), **who)
-        (folder / 'env.json').write_text(json.dumps(env))
-        (folder / 'env.json').chmod(0o600)
+        private(folder / 'env.json', json.dumps(env))
         run(env, folder, 'git', 'clone', '-q', str(root / 'demo.git'), 'demo')
         clone = folder / 'demo'
         if device == DEVICES[0]:

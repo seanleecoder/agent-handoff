@@ -10,7 +10,8 @@ Git work, `recover.py` for sessions that ended without a brief. `install.py` lin
    and marks all session text with `>`.
 4. `relay.py` has no network code. A transport must follow the scope rules, so that work
    repositories can get stricter ones than personal ones. `pickup.py` is the transport: it sends only
-   what `relay.py pack` made, and checks the scope again on arrival. It never sends without a set-up peer.
+   what `relay.py pack` made, plus a few notes to show. Both devices check the scope, right before a
+   transfer and on arrival, and also before a session is listed or opened from the other device.
 5. A failed Git command is an error, never an empty result.
 6. Standard library only, and Python 3.9 syntax: that is what macOS ships as `/usr/bin/python3`.
 7. Keep the README's Status section true. List only what was really tested.

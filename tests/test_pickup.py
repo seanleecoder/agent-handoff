@@ -1,5 +1,6 @@
 """pickup.py between two simulated devices, with real tmux and Git and a stand-in for ssh and the agents."""
 import io
+import json
 import os
 from pathlib import Path
 import re
@@ -10,9 +11,11 @@ import tarfile
 import tempfile
 import time
 import unittest
+from unittest import mock
 
 ROOT = Path(__file__).resolve().parents[1]
-sys.path.insert(0, str(ROOT / 'poc'))
+sys.path[:0] = [str(ROOT / 'poc'), str(ROOT / 'relay')]
+import pickup  # noqa: E402
 import two_devices  # noqa: E402
 
 # Behaves like an agent: each line typed is a turn. It writes a transcript and calls the hooks it was given.
@@ -20,10 +23,18 @@ AGENT = r'''#!%s
 import json, os, subprocess, sys, uuid
 from pathlib import Path
 harness, args, cwd = Path(sys.argv[0]).name, sys.argv[1:], os.getcwd()
+if args == ['--version']:
+    old = Path.home() / 'old-version'
+    if old.exists():
+        import time
+        time.sleep(60)  # Such as a wrapper that waits for something.
+    sys.exit(print('2.1.400 (Claude Code)'))
 def value(flag):
     return args[args.index(flag) + 1] if flag in args else None
 if harness == 'claude':
-    session = value('--session-id') or value('--resume')
+    if value('--session-id') and ('--continue' in args or '--resume' in args):
+        sys.exit('Error: --session-id cannot be used with --continue or --resume')
+    session = value('--session-id') or value('--resume') or str(uuid.uuid4())
     folder = Path.home() / '.claude/projects' / ''.join(c if c.isalnum() else '-' for c in cwd)
     path = folder / (session + '.jsonl')
     hooks = json.loads(value('--settings'))['hooks']
@@ -52,6 +63,14 @@ assert 'resume' not in args or value('-C') == cwd
 print('READY', path.read_text().count('"text"') if path.exists() else 0, flush=True)
 for line in sys.stdin:
     call('UserPromptSubmit')
+    if line.strip() in ('stop', 'hang'):
+        record(line.strip())
+        call('Interrupt')
+        call('Notification', 'idle_prompt')
+        print('STOPPED', flush=True)
+        continue
+    if line.strip() == 'places':
+        print('PLACES', *[os.environ.get(name, 'unset') for name in ('CLAUDE_CONFIG_DIR', 'CODEX_HOME')], flush=True)
     if line.strip() == 'ask':
         call('Notification')
         print('ALLOW?', flush=True)
@@ -100,8 +119,12 @@ class Pickup(unittest.TestCase):
         self.assertEqual(done.returncode, code, done.stdout + done.stderr)
         return done.stdout + done.stderr
 
-    def new(self, device, harness='claude'):
-        name = re.search(r'session (\S+)', self.pickup(device, 'new', '--detached', harness))[1]
+    def relay(self, device, *args):
+        subprocess.run([sys.executable, '-I', '-B', str(ROOT / 'relay/relay.py'), *args],
+                       cwd=self.root / device / 'demo', env=self.env[device], check=True, capture_output=True)
+
+    def new(self, device, harness='claude', *args):
+        name = re.search(r'session (\S+)', self.pickup(device, 'new', '--detached', harness, *args))[1]
         self.sees(device, name, 'READY 0')
         return name
 
@@ -117,7 +140,23 @@ class Pickup(unittest.TestCase):
 
     def packs(self, device):
         return sorted(path for path in self.root.glob(device + '/state/agent-relay/pickup/inbox/*/*')
-                      if not path.name.startswith('.'))
+                      if not path.name.startswith('.') and path.is_dir())
+
+    def receive(self, pack, name=None, details=None, code=0):
+        """Hand a pack to the phone, as the laptop would."""
+        stream = io.BytesIO()
+        with tarfile.open(fileobj=stream, mode='w') as archive:
+            for text in details or ():
+                info = tarfile.TarInfo('pickup.json')
+                info.size = len(text)
+                archive.addfile(info, io.BytesIO(text))
+            for path in sorted(pack.rglob('*')):
+                if path.is_file():
+                    archive.add(path, '%s/%s' % (name or pack.name, path.relative_to(pack)))
+        done = subprocess.run([str(self.root / 'phone/pickup'), 'receive', '--protocol', '2', '--from', 'laptop'],
+                              input=stream.getvalue(), capture_output=True)
+        self.assertEqual(done.returncode, code, done.stderr)
+        return done.stderr.decode()
 
     def git(self, device, *args, cwd='demo'):
         return subprocess.run(['git', *args], cwd=self.root / device / cwd, env=self.env[device], check=True,
@@ -160,9 +199,9 @@ class Pickup(unittest.TestCase):
         self.assertNotIn('copy', self.pickup('phone'))  # Its original can be opened.
         (self.root / 'laptop/off').touch()
         listed = self.pickup('phone')
-        self.assertIn('demo %s  [copy, 0 min old]' % harness, listed)
+        self.assertIn('laptop: %s  [copy, 0 min old]' % name, listed)
         self.assertIn('laptop is not reachable', listed)
-        here = re.search(r'session (\S+)', self.pickup('phone', 'open', '--detached', pack.name))[1]
+        here = re.search(r'session (\S+)', self.pickup('phone', 'open', '--detached', name))[1]
         self.sees('phone', here, 'READY 1')
         work = 'demo-relay-' + pack.name
         self.assertEqual(self.git('phone', 'status', '--porcelain', cwd=work), status)
@@ -178,19 +217,203 @@ class Pickup(unittest.TestCase):
         self.assertIn('1 sent, 0 still waiting', self.pickup('phone', 'sync'))
         self.assertEqual(len(self.packs('laptop')), had + 1)
 
-    def test_only_allowed_repositories_are_copied_and_received(self):
+    def test_only_repositories_allowed_on_both_devices_are_shown_and_copied(self):
         name = self.new('laptop')
-        relay = [sys.executable, '-I', '-B', str(ROOT / 'relay/relay.py')]
-        demo = self.root / 'laptop/demo'
-        subprocess.run([*relay, 'allow', '--scope', 'work'], cwd=demo, env=self.env['laptop'], check=True,
-                       capture_output=True)
+        self.assertIn('laptop: %s  [' % name, self.pickup('phone'))
+        row = json.loads(self.pickup('laptop', 'sessions', '--protocol', '2'))['sessions'][0]
+        direct = ['attach', '--protocol', '2', '--repo', row['repo'], '--scope', 'personal', '--instance']
+        self.assertIn('that session has ended', self.pickup('laptop', *direct, '0' * 16, code=1))
+        self.pickup('laptop', 'attach', name, code=2)
+        self.pickup('laptop', 'sessions', code=2)
+        # A session that pickup.py did not label may be anything.
+        subprocess.run(['tmux', 'new-session', '-d', '-s', 'other', '-c', str(self.root / 'laptop/demo'), 'sleep 60',
+                        ';', 'set-option', '-t', '=other:', '@pickup_harness', 'claude'], env=self.env['laptop'],
+                       check=True)
+        self.assertNotIn('other', self.pickup('laptop', 'sessions', '--protocol', '2'))
+        self.relay('laptop', 'allow', '--scope', 'work')
         self.say('laptop', name, 'secret work')
-        self.until(lambda: 'switched off' in self.pickup('laptop'), 'the refusal to pack')
-        subprocess.run([*relay, 'scope', 'work', 'on'], cwd=demo, env=self.env['laptop'], check=True,
-                       capture_output=True)
+        self.assertIn('only on this device: ', self.pickup('laptop'))
+        self.assertNotIn(name, self.pickup('phone'))
+        self.assertIn('may not be opened', self.pickup('laptop', *direct, row['instance'], code=1))
+        self.relay('laptop', 'scope', 'work', 'on')
+        self.assertRegex(self.pickup('phone'), r'^1 session\(s\) of laptop not shown')
         self.say('laptop', name, 'more')
         self.until(lambda: 'another scope' in self.pickup('laptop'), 'the refusal to receive')
         self.assertEqual(self.packs('phone'), [])
+
+    def test_the_remote_given_to_add_is_used_on_both_devices(self):
+        shutil.copytree(self.root / 'demo.git', self.root / 'chosen.git')
+        for device in two_devices.DEVICES:
+            self.relay(device, 'deny')
+            self.git(device, 'remote', 'add', 'chosen', str(self.root / 'chosen.git'))
+            self.pickup(device, 'add', '--scope', 'personal', '--remote', 'chosen')
+        name = self.new('laptop')
+        self.say('laptop', name, 'one')
+        pack = self.until(lambda: self.packs('phone'), 'the copy')[0]
+        self.assertIn('chosen', json.loads((pack / 'manifest.json').read_text())['repo'])
+        (self.root / 'laptop/off').touch()
+        (self.root / 'chosen.git').rename(self.root / 'away')
+        opened = self.pickup('phone', 'open', '--detached', name)
+        self.assertRegex(opened, r'git fetch from chosen failed \(exit \d+\)')
+        self.sees('phone', re.search(r'session (\S+)', opened)[1], 'READY 1')
+        self.git('phone', 'remote', 'set-url', 'chosen', str(self.root / 'demo.git'))
+        self.assertIn('the address of its remote chosen changed', self.pickup('phone'))
+
+    def test_a_waiting_copy_is_checked_again_before_it_is_sent(self):
+        used = self.root / 'ssh-was-used'
+        settings = json.loads((self.root / 'laptop/config/agent-relay/pickup.json').read_text())
+        ssh = ['setup', '--name', 'laptop', '--peer', 'phone', '--remote', settings['remote'], '--ssh']
+        logged = "sh -c 'touch %s; exec %s \"$@\"' ssh" % (used, settings['ssh'])
+        self.pickup('laptop', *ssh, logged)
+        self.git('laptop', 'update-index', '--assume-unchanged', 'calc.py')
+        (self.root / 'laptop/demo/calc.py').write_text('hidden edit')
+        (self.root / 'phone/off').touch()
+        name = self.new('laptop')
+        self.say('laptop', name, 'one')
+        self.until(lambda: 'waiting to be sent' in self.pickup('laptop'), 'a failed delivery')
+        self.assertRegex(self.pickup('laptop'), r'! changes to these files are not in the pack.*calc\.py')
+        (self.root / 'phone/off').unlink()
+        used.unlink()
+        self.relay('laptop', 'deny')
+        self.assertIn('is not allowed', self.pickup('laptop', 'sync', code=1))
+        self.relay('laptop', 'allow', '--scope', 'personal')
+        self.pickup('laptop', *ssh, settings['ssh'])
+        held = self.pickup('laptop', 'sync', code=1)
+        self.assertIn('meant for another connection', held)
+        self.assertFalse(used.exists())
+        ident = pickup.relay.PACK.search(held)[0]
+        self.assertIn('1 sent', self.pickup('laptop', 'sync', '--rebind', ident))
+        (self.root / 'laptop/off').touch()
+        self.assertRegex(self.pickup('phone'), r'! changes to these files are not in the pack.*calc\.py')
+        self.assertIn('WARNING: changes to these files', self.pickup('phone', 'open', '--detached', 'laptop:' + name))
+
+    def test_a_transfer_that_hangs_is_ended(self):
+        # The other side fills the error output, reads nothing, and leaves a process that ignores the first signal.
+        script = "head -c 300000 /dev/zero >&2; sh -c 'trap \"\" TERM; echo $$ >%s; sleep 60' & sleep 60"
+        noted, began = self.root / 'child', time.monotonic()
+        code, _, errors, problem = pickup.supervised(['sh', '-c', script % noted], 2,
+                                                     lambda stream: stream.write(b'x' * 10 ** 7))
+        self.assertIn('no answer within 2 seconds', problem)
+        self.assertLess(time.monotonic() - began, 15)
+        self.assertLessEqual(len(errors), 1 << 14)
+        self.until(lambda: subprocess.run(['kill', '-0', noted.read_text().strip()], capture_output=True).returncode,
+                   'the end of what ssh started')
+
+    def test_a_repeated_old_or_damaged_copy_does_no_harm(self):
+        name = self.new('laptop')
+        self.say('laptop', name, 'one')
+        pack = self.until(lambda: self.packs('phone'), 'the copy')[0]
+        source = Path(shutil.copytree(pack, self.root / 'again'))
+        os.utime(pack, (time.time() - 10 * 86400,) * 2)
+        arrived = pack.stat().st_mtime
+        self.receive(source, pack.name)  # The answer to the first delivery was lost.
+        self.assertEqual(pack.stat().st_mtime, arrived)
+        manifest = json.loads((source / 'manifest.json').read_text())
+        (source / 'manifest.json').write_text(json.dumps(dict(manifest, branch='other')))
+        self.assertIn('another copy with the ID', self.receive(source, pack.name, code=1))
+        for details in ([b'{}', b'{}'], [b'[]'], [b'{"name": "../x"}'], [b' ' * 70000]):
+            self.receive(source, pack.name, details, code=1)
+        damaged = pack.with_name('20260101-000000-abcd')
+        shutil.copytree(pack, damaged)
+        (damaged / 'code.bundle').write_text('damaged')
+        newer = '20990101-000000-abcd'
+        (source / 'manifest.json').write_text(json.dumps(dict(manifest, id=newer)))
+        self.receive(source, newer, [b'{"name": "from-laptop", "partial": true}'])
+        self.assertEqual([path.name for path in self.packs('phone')], [damaged.name, newer])
+        (self.root / 'laptop/off').touch()
+        listed = self.pickup('phone')
+        self.assertIn('ignored a damaged copy', listed)
+        self.assertRegex(listed, r'from-laptop  \[copy.*\n +! the agent was stopped in the middle')
+        for path in self.packs('phone'):
+            os.utime(path, (time.time() - 15 * 86400,) * 2)
+        self.assertIn('no sessions', self.pickup('phone'))
+        self.assertEqual(list((self.root / 'phone/state/agent-relay/pickup/inbox/laptop').iterdir()), [])
+
+    def test_a_removed_worktree_is_explained_and_can_be_restored(self):
+        name = self.new('laptop')
+        self.say('laptop', name, 'one')
+        pack = self.until(lambda: self.packs('phone'), 'the copy')[0]
+        (self.root / 'laptop/off').touch()
+        work = self.root / 'phone' / ('demo-relay-' + pack.name)
+
+        def leave():
+            subprocess.run(['tmux', 'kill-server'], env=self.env['phone'], check=True)
+        self.pickup('phone', 'open', '--detached', name)
+        leave()
+        self.git('phone', 'worktree', 'remove', '--force', str(work))
+        told = self.pickup('phone', 'open', '--detached', name, code=1)
+        for line in re.findall(r'^  (git .*)$', told, re.M):
+            subprocess.run(line, shell=True, env=self.env['phone'], check=True, capture_output=True)
+        self.sees('phone', re.search(r'session (\S+)', self.pickup('phone', 'open', '--detached', name))[1], 'READY 1')
+        leave()
+        self.git('phone', 'worktree', 'remove', '--force', str(work))
+        self.git('phone', 'branch', '-D', 'relay-' + pack.name)
+        self.sees('phone', re.search(r'session (\S+)', self.pickup('phone', 'open', '--detached', name))[1], 'READY 1')
+        leave()
+        shutil.rmtree(work)
+        subprocess.run(['git', 'init', '-q', str(work)], check=True)
+        self.assertIn('cannot tell whether', self.pickup('phone', 'open', '--detached', name, code=1))
+
+    def test_an_interrupted_turn_is_copied_and_marked(self):
+        for old, line, shown in ((False, 'stop', 'interrupted'), (True, 'hang', 'idle, not confirmed')):
+            with self.subTest(shown):
+                if old:
+                    (self.home / 'old-version').touch()
+                name, before = self.new('laptop'), self.packs('phone')
+                self.say('laptop', name, line)
+                self.until(lambda: [path for path in self.packs('phone') if path not in before], 'the copy')
+                self.assertIn('%s  [%s; copied' % (name, shown), self.pickup('laptop'))
+        (self.root / 'laptop/off').touch()
+        self.assertEqual(self.pickup('phone').count('! the agent was stopped in the middle of a turn'), 2)
+        self.assertEqual([pickup.next_state(*args) for args in (
+            ('Notification', 'idle_prompt', 'done', True, True),
+            ('Notification', 'idle_prompt', 'working', False, True),
+            ('Notification', 'idle_prompt', 'working', True, False),
+            ('Notification', 'auth_success', 'done', True, True),
+            ('Interrupt', '', 'done', True, False), ('PostToolUse', '', 'interrupted', True, False),
+            ('StopFailure', '', 'working', True, False), ('UserPromptSubmit', '', 'interrupted', True, False))],
+            [None] * 6 + ['stopped by an error', 'working'])
+
+    def test_an_agent_starts_with_any_name_options_and_places(self):
+        demo = self.root / 'laptop/demo'
+        # This name is cut to one that would start with a hyphen. It also has what TOML and tmux treat specially.
+        odd = demo.with_name('x' * 9 + '-' * 9 + 'y' * 61 + '\U0001f600\x7f')
+        self.git('laptop', 'clone', '-q', str(self.root / 'demo.git'), str(odd))
+        with mock.patch.dict(os.environ, self.env['laptop'], clear=True), pickup.inside(odd):
+            row = pickup.start('claude', str(odd), ['--continue', 'fix this;'])
+            pickup.tmux('kill-session', '-t', row['id'])
+            self.assertRegex(row['name'], r'^y+--claude$')
+            notify = pickup.agent_command('codex', 'n', 'i', str(odd), [])[2]
+        self.assertIn('\U0001f600\\u007f', notify)
+        if sys.version_info >= (3, 11):
+            import tomllib
+            self.assertIn(str(odd), tomllib.loads(notify)['notify'])
+        for args, expected in ((['--resume', 'x'], 1), (['-c'], 1), (['--session-id=x'], 1), (['-rx'], 1),
+                               (['-pc'], 1), (['--model', 'x'], 0), (['--', '--resume'], 0), (['-p', 'x'], 0)):
+            self.assertEqual(pickup.picks_session(args), bool(expected), args)
+        name = self.new('laptop', 'claude', '--continue')
+        self.say('laptop', name, 'one')
+        self.until(lambda: self.packs('phone'), 'a copy without a session ID from pickup.py')
+        # The running tmux server has other places than the shell that starts the next agent.
+        path = self.root / 'laptop/env.json'
+        self.assertNotIn('CODEX_HOME', json.loads(path.read_text()))
+        subprocess.run(['tmux', 'set-environment', '-g', 'CODEX_HOME', '/stale'], env=self.env['laptop'], check=True)
+        path.write_text(json.dumps(dict(self.env['laptop'], CLAUDE_CONFIG_DIR='/given')))
+        name = self.new('laptop')
+        self.say('laptop', name, 'places')
+        self.sees('laptop', name, 'PLACES /given unset')
+        told = self.pickup('laptop', 'setup', '--name', 'laptop', '--peer', 'phone', '--remote', 'x')
+        self.assertIn('XDG_STATE_HOME=%s' % self.env['laptop']['XDG_STATE_HOME'], told)
+
+    def test_the_demo_stores_no_login(self):
+        logins = dict(GITHUB_TOKEN='sentinel-1', ANTHROPIC_API_KEY='sentinel-2', MY_LOGIN='sentinel-3')
+        with mock.patch.dict(os.environ, logins):
+            two_devices.up(self.root / 'second', self.home)
+        two_devices.down(self.root / 'second')
+        files = [path for path in (self.root / 'second').rglob('*') if path.is_file()]
+        self.assertTrue(any(path.name == 'env.json' for path in files))
+        self.assertEqual([path for path in files if b'sentinel-' in path.read_bytes()], [])
+        self.assertEqual({path.stat().st_mode & 0o777 for path in files if path.name == 'env.json'}, {0o600})
 
     def test_only_the_newest_copy_is_kept_and_a_bad_one_is_refused(self):
         name = self.new('laptop')
@@ -206,8 +429,8 @@ class Pickup(unittest.TestCase):
                 info = tarfile.TarInfo(entry)
                 info.size = 2
                 archive.addfile(info, io.BytesIO(b'{}'))
-            done = subprocess.run([str(self.root / 'phone/pickup'), 'receive', '--from', 'laptop'],
-                                  input=stream.getvalue(), capture_output=True)
+            done = subprocess.run([str(self.root / 'phone/pickup'), 'receive', '--protocol', '2', '--from',
+                                   'laptop'], input=stream.getvalue(), capture_output=True)
             self.assertEqual(done.returncode, 1, entry)
         self.assertEqual(self.packs('phone'), kept)
         self.assertEqual(list(self.root.rglob('.partial-*')), [])
