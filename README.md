@@ -165,6 +165,82 @@ folder. The files in `~/.local/state/agent-relay/running` name both. If the plac
 as a removed SD card, or is not the same one as before, the file stays and each run warns, until
 the place is back. If it is gone for good, delete that file.
 
+## One command for two devices (proof of concept)
+
+`relay/pickup.py` lists the agent sessions of both devices and opens the one you choose. It needs
+`tmux` on both, and `ssh` between them. **It has only run between two simulated devices on one
+phone, with a stand-in for `ssh`.** Try it that way, without any network or server:
+
+```sh
+python3 -B poc/two_devices.py up          # makes ~/pickup-poc with a "laptop" and a "phone"
+~/pickup-poc/laptop/pickup new claude     # work with the agent, then leave with Ctrl-b d
+~/pickup-poc/phone/pickup                 # the same session, seen from the phone
+touch ~/pickup-poc/laptop/off             # the laptop is asleep; the phone now offers the last copy
+python3 -B poc/two_devices.py down        # ends the agents
+```
+
+- **The other device is on:** you get the live session, also to answer a waiting approval.
+- **It is off:** you get the copy made after the last turn, as a new session in a new worktree. The
+  original stays as it is. If you continue both, you have two sessions; nothing merges them.
+- **Which repositories:** run `pickup.py add --scope personal` in each one, on both devices. Sessions
+  of any other repository stay on their device: they are not listed, opened or copied from the other
+  one. Before a copy is sent, the other device is asked whether it allows that repository. If only one
+  device allows a repository, the other one is not sent its name, only how many sessions are not
+  shown. The devices compare codes that are new for each question. This is no protection against a
+  device you do not trust: with such a code it could test names that it guesses.
+  After you take a permission back, copies you already have are hidden too, until they expire. A
+  connection that is already open stays open. This limits only `pickup.py`: whoever can use `ssh` can
+  still do anything there.
+- **Which remote** identifies the repository is what you name with `add --remote`, else the default
+  of `relay.py`. Worktrees use the setting of their main checkout.
+- Copies are made for Claude Code and Codex. Antigravity and Grok Build sessions can only be opened
+  live.
+- The hooks for this are given to each agent as it starts, so only sessions started with
+  `pickup.py new` are listed and copied. For Codex this replaces your own `notify` setting in those
+  sessions. No settings file is changed.
+- **Some options of the agents are refused** by `pickup.py new`. `--settings`, `--safe-mode` and
+  `--bare` of Claude Code and `-c notify=...` of Codex would turn these hooks off. `-C` of Codex,
+  `--cwd` of Grok Build, `--project` of Antigravity and `--worktree` of Claude Code would make the agent
+  work in another place than the one that is shared: make that worktree first and start there.
+- **`resume`, `fork` and `agents` of Codex are refused too,** even for a conversation of the same
+  repository, because they can show one from another. If a prompt is just such a word, put `--` before
+  it. This is about how an agent is started. What you open inside a running agent, the other device sees
+  too.
+- **Opening a copy again** goes to the agent that already runs in its worktree, also after `/clear`. If
+  you started another one there yourself, end that one first.
+- **`tmux` with a socket of its own** (`tmux -L` or `-S`): the other device looks only at the default
+  one. `pickup.py` warns you, and `env -u TMUX` in front of the command starts the session there.
+- **Interrupted turns** of Claude Code are copied too and marked as incomplete. This needs version
+  2.1.335 or later: tried with 2.1.334, it reported nothing after Esc, so update it. A turn whose end
+  no agent reports makes no copy until the next turn ends: an interrupted one in Codex, or a crash.
+- **A copy is also marked as incomplete** if your next turn began before it was made, because it can
+  have half-made changes. The next copy replaces it.
+- **Warnings:** if a copy lacks something, such as ignored files, the list says so on both devices.
+  You see it again before the session opens.
+- **A copy that cannot be sent waits,** and is sent by `pickup.py sync` or replaced by the one of the
+  next turn. The permission is checked again before each try. After `setup` with another device or
+  connection, waiting copies are held back until you send each with `pickup.py sync --rebind ID`.
+- The receiving device keeps the newest copy of each session, and one you opened. `pickup.py`
+  removes them 14 days after they arrived, the next time it runs. Worktrees and sessions made from
+  them stay. Which copy is newer is a number that the sending device counts up, not the time, so a
+  clock that was set back does no harm. If its folder `~/.local/state/agent-relay` is lost, it goes on
+  from the time of day.
+
+For two real devices, run this on each, with the names swapped. Both need the same version, so update
+them together. Otherwise they say so and share nothing. Agents that were already running go on, but
+restart them to get every fix:
+
+```sh
+python3 -B relay/pickup.py setup --name phone --peer laptop --remote "python3 -I -B PATH/pickup.py"
+python3 -B relay/pickup.py add --scope personal      # in each repository
+```
+
+`--peer` is the name of the other device in `~/.ssh/config`, and `PATH` is where it has this folder.
+`ssh` starts the command without your shell profile. If the other device sets `XDG_CONFIG_HOME`,
+`XDG_STATE_HOME`, `TMUX_TMPDIR`, `CLAUDE_CONFIG_DIR` or `CODEX_HOME` there, put them in front, for
+example `--remote "env TMUX_TMPDIR=/some/folder python3 -I -B PATH/pickup.py"`. `setup` prints the
+right command for the device it runs on.
+
 ## Privacy
 
 Everyone who can read the remote can read a pushed brief and the commits it carries. The

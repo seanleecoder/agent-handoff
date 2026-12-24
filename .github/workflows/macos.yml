@@ -11,11 +11,13 @@ permissions:
 jobs:
   macos:
     runs-on: macos-latest
-    timeout-minutes: 10
+    timeout-minutes: 20
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
         with:
           persist-credentials: false
+      # Without tmux the tests of pickup.py are skipped.
+      - run: brew install tmux
       # The Python a Mac has without installing anything.
       - run: /usr/bin/python3 --version
       - run: /usr/bin/python3 -B -c 'import sys, unittest; sys.exit(not unittest.defaultTestLoader.discover("tests").countTestCases())'
