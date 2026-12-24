@@ -275,6 +275,8 @@ class Pickup(unittest.TestCase):
         self.assertIn('only on this device: ', self.pickup('laptop'))
         self.assertNotIn(name, self.pickup('phone'))
         self.assertIn('may not be opened', self.pickup('laptop', *direct, row['instance'], code=1))
+        self.sees('laptop', name, 'IDLE')
+        self.settle()  # Else a slow device packs that turn only after the next line.
         self.relay('laptop', 'scope', 'work', 'on')
         self.assertRegex(self.pickup('phone'), r'^1 session\(s\) of laptop not shown')
         # Everything that goes from the laptop to the phone is written down here.
