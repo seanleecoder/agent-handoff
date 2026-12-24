@@ -434,7 +434,7 @@ class Pickup(unittest.TestCase):
             row = pickup.start('claude', str(odd), ['--continue', 'fix this;'])
             pickup.tmux('kill-session', '-t', row['id'])
             self.assertRegex(row['name'], r'^y+--claude$')
-            self.assertEqual(row['folder'], str(odd))
+            self.assertEqual(row['folder'].replace('\\177', '\x7f'), str(odd))  # Older tmux prints it like that.
             notify = pickup.agent_command('codex', 'n', 'i', str(odd), [])[2]
             with mock.patch.object(pickup, 'SELF', [sys.executable, str(self.root / 'gone.py')]):
                 hooks = json.loads(pickup.agent_command('claude', 'n', 'i', str(odd), [])[2])['hooks']
