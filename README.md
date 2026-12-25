@@ -18,8 +18,9 @@ parent. So:
 - briefs do not show up as branches, and a saved brief is never replaced. If a remote has a
   different commit under the same ID, `list --fetch` keeps yours and reports both.
 
-**Uncommitted files do not travel.** The script names them and the skill offers a normal
-commit first. The conversation, running processes and pending approvals do not move either.
+**Uncommitted files and stashes do not travel.** The script names the files and
+counts the stashes, and the skill offers a normal commit first. The conversation, running
+processes and pending approvals do not move either.
 
 ## Install
 

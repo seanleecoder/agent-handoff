@@ -19,6 +19,8 @@ repository as the working directory.
 2. Uncommitted work does **not** travel. If there is any, tell the user which files
    and offer an ordinary commit on a branch, so the repository's hooks run. Commit
    only if they agree. Otherwise save anyway; the brief lists what stays behind.
+   Stashes do not travel either, and the brief gives only their number. If one belongs to this
+   work, tell the user and say so under State. Do not apply or drop a stash unless they ask.
 3. Pipe the brief in. All five sections are required; write "None" if one is empty.
 
 ```sh

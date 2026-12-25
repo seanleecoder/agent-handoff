@@ -89,6 +89,11 @@ def uncommitted():
     return rows('status', '--porcelain=v1', '--untracked-files=all', '--ignore-submodules=none')
 
 
+def stashes():
+    """How many stashes this repository has. Only the number: old ones can be unrelated, and a title private."""
+    return len(rows('stash', 'list', '--no-show-signature', '--format=%H'))
+
+
 def git_file(name):
     """Text of a file in Git's own folder, or None when there is none."""
     try:
@@ -195,7 +200,7 @@ def save(args):
         raise Problem('the brief is not valid UTF-8: %s' % error)
     goal = check_brief(text)
     remote = pick_remote(args.remote, sending=True)  # A wrong name must fail before anything is stored.
-    dirty, waiting = uncommitted(), unfinished()
+    dirty, waiting, stashed = uncommitted(), unfinished(), stashes()
     now = datetime.datetime.now(datetime.timezone.utc)
     device = 'android' if hasattr(sys, 'getandroidapilevel') or 'ANDROID_ROOT' in os.environ \
         else {'Darwin': 'macos'}.get(platform.system(), platform.system().lower())
@@ -203,6 +208,7 @@ def save(args):
              '- Saved: %s on %s with %s' % (now.strftime('%Y-%m-%d %H:%M UTC'), device, args.harness),
              '- Branch: %s' % (branch() or '(detached HEAD)'), '- Commit: %s' % base,
              *['- Unfinished on that device: %s' % name for name in waiting],
+             *(['- Stashes left behind, perhaps from other work: %d' % stashed] if stashed else []),
              '- Uncommitted files left behind: %d' % len(dirty), *file_list(dirty)]
     subject = 'handoff: ' + (goal if len(goal) <= 60 else goal[:57].rstrip() + '...')
     message = '\n'.join([subject, '', text, '', *facts, ''])
@@ -213,6 +219,8 @@ def save(args):
     print('saved %s on this device only' % ident)
     if waiting:
         print('WARNING: unfinished here and not included: %s' % one_line(', '.join(waiting)))
+    if stashed:
+        print('WARNING: %d stash(es) in this repository are not included (git stash list)' % stashed)
     if dirty:
         print('WARNING: %d uncommitted file(s) are not included; the brief contains only these names:' % len(dirty))
         print('\n'.join(file_list(dirty)))
