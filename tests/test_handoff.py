@@ -81,6 +81,19 @@ class Handoff(unittest.TestCase):
             self.assertIn('new é.txt', text)
         self.assertEqual(self.git(self.laptop, 'diff', 'HEAD', 'refs/handoff/' + ident, '--stat'), '')
 
+    def test_stashes_are_counted_without_their_titles_and_left_alone(self):
+        self.assertNotIn('tash', self.save(self.laptop)[1])
+        for title in ('private title', 'another'):
+            (self.laptop / 'a.txt').write_text(title)
+            self.git(self.laptop, 'stash', 'push', '-m', title)
+        before = self.git(self.laptop, 'stash', 'list', '--format=%H %gs')
+        ident, output = self.save(self.laptop)
+        self.assertIn('WARNING: 2 stash(es) in this repository are not included', output)
+        shown = self.run_script(self.laptop, 'show', ident)
+        self.assertIn('> - Stashes left behind, perhaps from other work: 2\n', shown)
+        self.assertNotIn('private title', output + shown)
+        self.assertEqual(self.git(self.laptop, 'stash', 'list', '--format=%H %gs'), before)
+
     def test_incomplete_brief_is_refused_and_stores_nothing(self):
         for bad in ('', BRIEF.replace('## Checks\nNot run\n', ''), BRIEF.replace('Not run', ' ')):
             with self.subTest(brief=bad):
