@@ -88,6 +88,10 @@ class Handoff(unittest.TestCase):
                                  'missing or empty section')
         self.assertEqual(self.git(self.laptop, 'for-each-ref', 'refs/handoff'), '')
 
+    def test_a_heading_in_a_quoted_file_does_not_become_the_title(self):
+        self.save(self.laptop, stdin=BRIEF.replace('Half', 'Half\n```\n## Goal\nnot this\n```'))
+        self.assertIn('handoff: Ship it', self.run_script(self.laptop, 'list'))
+
     def test_comparison_reports_newer_and_diverged_checkouts(self):
         self.commit(self.laptop, 'b.txt', 'two')
         ident, _ = self.save(self.laptop)

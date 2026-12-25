@@ -157,7 +157,9 @@ def check_brief(text):
     if '\0' in text:
         raise Problem('the brief contains a NUL byte')
     parts = re.split(r'(?m)^##[ \t]+(.+?)[ \t]*$', text)
-    found = {title.lower(): body.strip() for title, body in zip(parts[1::2], parts[2::2])}
+    found = {}
+    for title, body in zip(parts[1::2], parts[2::2]):
+        found.setdefault(title.lower(), body.strip())  # The first one: a quoted file can repeat a heading.
     missing = [name for name in SECTIONS if not found.get(name.lower())]
     if missing:
         raise Problem('missing or empty section: ' + ', '.join(missing))
