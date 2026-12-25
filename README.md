@@ -38,8 +38,11 @@ with `install.py --uninstall`. Repeat on each device.
 
 1. The agent saves the brief and shows a command like
    `git push --no-follow-tags --recurse-submodules=check origin refs/handoff/20260102-030405.678901-ab12`.
-   Nothing is sent until you run it or ask the agent to. Git refuses if a submodule has commits that
-   are on none of its remotes: push them from the submodule first.
+   Nothing is sent until you run it or ask the agent to. Git refuses if a commit being sent moves a
+   submodule to a commit that is on none of the submodule's remote branches, as far as this clone
+   knows: push it from the submodule first. Git also refuses if the remote has that commit only under
+   a tag or by its ID. If you are sure the other device can get it, use `--recurse-submodules=no`
+   instead. Submodule changes in commits that are already on the remote are not checked.
 2. On the other device, in a clone of the same repository, say "pick up where I left off".
    The agent fetches the briefs, compares the commit with that checkout and shows a
    `git worktree add` command that opens the code in a separate folder.

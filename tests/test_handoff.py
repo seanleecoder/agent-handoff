@@ -91,6 +91,7 @@ class Handoff(unittest.TestCase):
     def test_a_heading_in_a_quoted_file_does_not_become_the_title(self):
         self.save(self.laptop, stdin=BRIEF.replace('Half', 'Half\n```\n## Goal\nnot this\n```'))
         self.assertIn('handoff: Ship it', self.run_script(self.laptop, 'list'))
+        self.save(self.laptop, stdin=BRIEF.replace('Half', 'Half\n```\n## Checks\n## Next step\n```'))
 
     def test_comparison_reports_newer_and_diverged_checkouts(self):
         self.commit(self.laptop, 'b.txt', 'two')
@@ -393,6 +394,65 @@ class Handoff(unittest.TestCase):
         self.git(self.laptop, 'checkout', 'main')
         self.git(self.laptop, 'merge', '--no-commit', '--no-ff', '-s', 'ours', 'feature')  # Leaves no changed file.
         self.assertIn('WARNING: unfinished here and not included: merge\n', self.save(self.laptop)[1])
+
+    def stop(self, cwd, *args):
+        """Run a Git command that must stop on a conflict."""
+        with self.assertRaises(subprocess.CalledProcessError):
+            self.git(cwd, *args)
+
+    def waiting(self, cwd):
+        return re.findall(r'WARNING: unfinished here and not included: (.*)', self.save(cwd)[1])
+
+    def picks_and_reverts(self, clone):
+        for text in ('first', 'second', 'third'):
+            self.commit(clone, 'a.txt', text)
+        for name in ('cherry-pick', 'revert'):
+            self.git(clone, 'checkout', '--detach', 'main')
+            self.commit(clone, 'a.txt', 'other')
+            self.assertEqual(self.waiting(clone), [])
+            self.stop(clone, name, 'main~1')  # A single one leaves nothing but its ref.
+            self.assertEqual(self.waiting(clone), [name])
+            self.git(clone, name, '--abort')
+            self.stop(clone, name, 'main~1', 'main')
+            self.assertEqual(self.waiting(clone), [name])
+            self.commit(clone, 'a.txt', 'resolved')  # Now only the rest of the series is left.
+            self.assertEqual(self.waiting(clone), [name])
+            self.git(clone, name, '--quit')
+
+    def test_a_waiting_cherry_pick_or_revert_is_reported(self):
+        self.git(self.laptop, 'tag', 'CHERRY_PICK_HEAD')  # Must neither pass for a cherry-pick nor hide one.
+        self.picks_and_reverts(self.laptop)
+
+    def test_a_waiting_cherry_pick_or_revert_is_reported_with_reftable(self):
+        clone = self.home / 'reftable'
+        if subprocess.run(['git', 'init', '-b', 'main', '--ref-format=reftable', str(clone)], env=self.env,
+                          capture_output=True, timeout=30).returncode:
+            self.skipTest('this Git has no reftable')
+        self.picks_and_reverts(clone)
+
+    def test_am_and_the_steps_of_a_rebase_have_their_own_names(self):
+        self.git(self.laptop, 'checkout', '-b', 'feature')
+        self.commit(self.laptop, 'a.txt', 'two')
+        patch = self.home / 'patch'
+        patch.write_text(self.git(self.laptop, 'format-patch', '-1', '--stdout') + '\n')
+        self.git(self.laptop, 'checkout', 'main')
+        self.commit(self.laptop, 'a.txt', 'three')
+        self.stop(self.laptop, 'am', patch)
+        self.assertEqual(self.waiting(self.laptop), ['am'])
+        self.git(self.laptop, 'am', '--abort')
+        self.stop(self.laptop, 'rebase', '--apply', 'main', 'feature')
+        self.assertEqual(self.waiting(self.laptop), ['rebase of feature'])
+        self.git(self.laptop, 'rebase', '--abort')
+        self.git(self.laptop, 'checkout', '-b', 'joined', 'main~1')
+        self.commit(self.laptop, 'c.txt', 'left')
+        self.git(self.laptop, 'checkout', '-b', 'side', 'main~1')
+        self.commit(self.laptop, 'c.txt', 'right')
+        self.git(self.laptop, 'checkout', 'joined')
+        self.stop(self.laptop, 'merge', 'side')
+        self.commit(self.laptop, 'c.txt', 'both')
+        self.stop(self.laptop, 'rebase', '--rebase-merges', 'main')
+        self.assertTrue((self.laptop / '.git/MERGE_HEAD').exists())
+        self.assertEqual(self.waiting(self.laptop), ['rebase of joined'])
 
     def test_fetch_removes_only_old_leftovers_of_a_killed_fetch(self):
         now = int(time.time())

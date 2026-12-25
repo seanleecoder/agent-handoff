@@ -21,7 +21,7 @@ IMPORTS = 'refs/handoff-import/'  # Fetched refs wait here, never among the save
 SECTIONS = ('Goal', 'State', 'Decisions', 'Checks', 'Next step')
 HARNESSES = ('claude', 'codex', 'antigravity', 'grok')
 SHOWN = 20
-# Without the check, commits missing from a submodule's remote go unnoticed until the code is opened elsewhere.
+# Without the check, submodule commits that were never pushed go unnoticed until the code is opened elsewhere.
 PUSH = 'git push --no-follow-tags --recurse-submodules=check'
 STALE = 24 * 60 * 60  # Seconds after which an unfinished import can only be a leftover.
 # Briefs saved before microseconds were added have no fraction.
@@ -34,7 +34,8 @@ class Problem(Exception):
 
 def run_git(*args, stdin=None, env=None):
     """Bytes in and out: text mode would turn a lone CR into a line break."""
-    return subprocess.run(['git', '--no-optional-locks', '-c', 'core.quotePath=false', '-c', 'i18n.commitEncoding=UTF-8',
+    return subprocess.run(['git', '--no-optional-locks', '-c', 'core.quotePath=false',
+                           '-c', 'core.warnAmbiguousRefs=false', '-c', 'i18n.commitEncoding=UTF-8',
                            '-c', 'i18n.logOutputEncoding=UTF-8', *args], env=env, capture_output=True,
                           input=None if stdin is None else stdin.encode('utf-8'))
 
@@ -88,23 +89,33 @@ def uncommitted():
     return rows('status', '--porcelain=v1', '--untracked-files=all', '--ignore-submodules=none')
 
 
-# What Git keeps in its folder while an operation waits for the user.
-WAITING = (('rebase-merge', 'rebase'), ('rebase-apply', 'rebase or am'), ('MERGE_HEAD', 'merge'),
-           ('CHERRY_PICK_HEAD', 'cherry-pick'), ('REVERT_HEAD', 'revert'))
+def git_file(name):
+    """Text of a file in Git's own folder, or None when there is none."""
+    try:
+        with open(out('rev-parse', '--git-path', name), encoding='utf-8', errors='replace') as stream:
+            return stream.read()
+    except FileNotFoundError:
+        return None
 
 
 def unfinished():
     """Git operations waiting here, a rebase with its branch: HEAD is detached then and does not name it."""
-    found = []
-    for entry, name in WAITING:
-        path = out('rev-parse', '--git-path', entry)
-        if os.path.lexists(path):
-            try:
-                with open(os.path.join(path, 'head-name'), encoding='utf-8', errors='replace') as stream:
-                    name += ' of ' + re.sub('^refs/heads/', '', stream.read().strip())
-            except (FileNotFoundError, NotADirectoryError):
-                pass
+    for folder in ('rebase-merge', 'rebase-apply'):
+        if os.path.isdir(out('rev-parse', '--git-path', folder)):
+            head = git_file(folder + '/head-name')  # git am uses rebase-apply too, but has no branch to return to.
+            if head is None:
+                return ['am' if folder == 'rebase-apply' else 'rebase']
+            return ['rebase of ' + re.sub('^refs/heads/', '', head.strip())]  # A merge in it is one of its steps.
+    found = [] if git_file('MERGE_HEAD') is None else ['merge']
+    for ref, name in (('CHERRY_PICK_HEAD', 'cherry-pick'), ('REVERT_HEAD', 'revert')):
+        # Not a file in every ref format. The full name tells it from a branch or tag called the same;
+        # without core.warnAmbiguousRefs=false Git prints no name when both exist.
+        if git('rev-parse', '--verify', '--quiet', '--symbolic-full-name', ref, ok=(0, 1))[1] == ref:
             found.append(name)
+    # All that is left between two commits of a series.
+    series = {'pick': 'cherry-pick', 'revert': 'revert'}.get((git_file('sequencer/todo') or '').split(' ')[0])
+    if series and series not in found:
+        found.append(series)
     return found
 
 
@@ -159,7 +170,8 @@ def check_brief(text):
     parts = re.split(r'(?m)^##[ \t]+(.+?)[ \t]*$', text)
     found = {}
     for title, body in zip(parts[1::2], parts[2::2]):
-        found.setdefault(title.lower(), body.strip())  # The first one: a quoted file can repeat a heading.
+        # The first one with text: a quoted file can repeat a heading, also an empty one.
+        found[title.lower()] = found.get(title.lower()) or body.strip()
     missing = [name for name in SECTIONS if not found.get(name.lower())]
     if missing:
         raise Problem('missing or empty section: ' + ', '.join(missing))
