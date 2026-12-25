@@ -88,6 +88,26 @@ def uncommitted():
     return rows('status', '--porcelain=v1', '--untracked-files=all', '--ignore-submodules=none')
 
 
+# What Git keeps in its folder while an operation waits for the user.
+WAITING = (('rebase-merge', 'rebase'), ('rebase-apply', 'rebase or am'), ('MERGE_HEAD', 'merge'),
+           ('CHERRY_PICK_HEAD', 'cherry-pick'), ('REVERT_HEAD', 'revert'))
+
+
+def unfinished():
+    """Git operations waiting here, a rebase with its branch: HEAD is detached then and does not name it."""
+    found = []
+    for entry, name in WAITING:
+        path = out('rev-parse', '--git-path', entry)
+        if os.path.lexists(path):
+            try:
+                with open(os.path.join(path, 'head-name'), encoding='utf-8', errors='replace') as stream:
+                    name += ' of ' + re.sub('^refs/heads/', '', stream.read().strip())
+            except (FileNotFoundError, NotADirectoryError):
+                pass
+            found.append(name)
+    return found
+
+
 def remote_setting(sending):
     """(key, value) of the setting that decides where this branch is pushed, in Git's own order.
 
@@ -161,13 +181,14 @@ def save(args):
         raise Problem('the brief is not valid UTF-8: %s' % error)
     goal = check_brief(text)
     remote = pick_remote(args.remote, sending=True)  # A wrong name must fail before anything is stored.
-    dirty = uncommitted()
+    dirty, waiting = uncommitted(), unfinished()
     now = datetime.datetime.now(datetime.timezone.utc)
     device = 'android' if hasattr(sys, 'getandroidapilevel') or 'ANDROID_ROOT' in os.environ \
         else {'Darwin': 'macos'}.get(platform.system(), platform.system().lower())
     facts = ['## Recorded by handoff.py', '',
              '- Saved: %s on %s with %s' % (now.strftime('%Y-%m-%d %H:%M UTC'), device, args.harness),
              '- Branch: %s' % (branch() or '(detached HEAD)'), '- Commit: %s' % base,
+             *['- Unfinished on that device: %s' % name for name in waiting],
              '- Uncommitted files left behind: %d' % len(dirty), *file_list(dirty)]
     subject = 'handoff: ' + (goal if len(goal) <= 60 else goal[:57].rstrip() + '...')
     message = '\n'.join([subject, '', text, '', *facts, ''])
@@ -176,6 +197,8 @@ def save(args):
     # The zero old value makes Git refuse to replace an existing brief.
     out('update-ref', PREFIX + ident, commit, '0' * len(commit))
     print('saved %s on this device only' % ident)
+    if waiting:
+        print('WARNING: unfinished here and not included: %s' % one_line(', '.join(waiting)))
     if dirty:
         print('WARNING: %d uncommitted file(s) are not included; the brief contains only these names:' % len(dirty))
         print('\n'.join(file_list(dirty)))

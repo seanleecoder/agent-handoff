@@ -377,6 +377,19 @@ class Handoff(unittest.TestCase):
             (self.laptop / '.git/objects' / lost[:2] / lost[2:]).unlink()
             self.assertIn('git cat-file failed', self.run_script(self.laptop, *command, stdin=BRIEF, code=1))
 
+    def test_an_unfinished_rebase_or_merge_is_reported(self):
+        self.assertNotIn('nfinished', self.save(self.laptop)[1])
+        self.git(self.laptop, 'checkout', '-b', 'feature')
+        self.commit(self.laptop, 'b.txt', 'two')
+        self.git(self.laptop, '-c', 'sequence.editor=sed -i.bak s/^pick/edit/', 'rebase', '-i', 'HEAD~1')
+        ident, output = self.save(self.laptop)
+        self.assertIn('WARNING: unfinished here and not included: rebase of feature\n', output)
+        self.assertIn('> - Unfinished on that device: rebase of feature\n', self.run_script(self.laptop, 'show', ident))
+        self.git(self.laptop, 'rebase', '--continue')
+        self.git(self.laptop, 'checkout', 'main')
+        self.git(self.laptop, 'merge', '--no-commit', '--no-ff', '-s', 'ours', 'feature')  # Leaves no changed file.
+        self.assertIn('WARNING: unfinished here and not included: merge\n', self.save(self.laptop)[1])
+
     def test_fetch_removes_only_old_leftovers_of_a_killed_fetch(self):
         now = int(time.time())
         for made in (now - 90000, now - 60):
