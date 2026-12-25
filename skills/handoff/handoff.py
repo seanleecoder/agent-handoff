@@ -21,6 +21,8 @@ IMPORTS = 'refs/handoff-import/'  # Fetched refs wait here, never among the save
 SECTIONS = ('Goal', 'State', 'Decisions', 'Checks', 'Next step')
 HARNESSES = ('claude', 'codex', 'antigravity', 'grok')
 SHOWN = 20
+# Without the check, submodule commits that were never pushed go unnoticed until the code is opened elsewhere.
+PUSH = 'git push --no-follow-tags --recurse-submodules=check'
 STALE = 24 * 60 * 60  # Seconds after which an unfinished import can only be a leftover.
 # Briefs saved before microseconds were added have no fraction.
 ID = re.compile(r'([0-9]{8}-[0-9]{6})(\.[0-9]{6})?-[0-9a-f]{4}')
@@ -32,7 +34,8 @@ class Problem(Exception):
 
 def run_git(*args, stdin=None, env=None):
     """Bytes in and out: text mode would turn a lone CR into a line break."""
-    return subprocess.run(['git', '--no-optional-locks', '-c', 'core.quotePath=false', '-c', 'i18n.commitEncoding=UTF-8',
+    return subprocess.run(['git', '--no-optional-locks', '-c', 'core.quotePath=false',
+                           '-c', 'core.warnAmbiguousRefs=false', '-c', 'i18n.commitEncoding=UTF-8',
                            '-c', 'i18n.logOutputEncoding=UTF-8', *args], env=env, capture_output=True,
                           input=None if stdin is None else stdin.encode('utf-8'))
 
@@ -86,6 +89,36 @@ def uncommitted():
     return rows('status', '--porcelain=v1', '--untracked-files=all', '--ignore-submodules=none')
 
 
+def git_file(name):
+    """Text of a file in Git's own folder, or None when there is none."""
+    try:
+        with open(out('rev-parse', '--git-path', name), encoding='utf-8', errors='replace') as stream:
+            return stream.read()
+    except FileNotFoundError:
+        return None
+
+
+def unfinished():
+    """Git operations waiting here, a rebase with its branch: HEAD is detached then and does not name it."""
+    for folder in ('rebase-merge', 'rebase-apply'):
+        if os.path.isdir(out('rev-parse', '--git-path', folder)):
+            head = git_file(folder + '/head-name')  # git am uses rebase-apply too, but has no branch to return to.
+            if head is None:
+                return ['am' if folder == 'rebase-apply' else 'rebase']
+            return ['rebase of ' + re.sub('^refs/heads/', '', head.strip())]  # A merge in it is one of its steps.
+    found = [] if git_file('MERGE_HEAD') is None else ['merge']
+    for ref, name in (('CHERRY_PICK_HEAD', 'cherry-pick'), ('REVERT_HEAD', 'revert')):
+        # Not a file in every ref format. The full name tells it from a branch or tag called the same;
+        # without core.warnAmbiguousRefs=false Git prints no name when both exist.
+        if git('rev-parse', '--verify', '--quiet', '--symbolic-full-name', ref, ok=(0, 1))[1] == ref:
+            found.append(name)
+    # All that is left between two commits of a series.
+    series = {'pick': 'cherry-pick', 'revert': 'revert'}.get((git_file('sequencer/todo') or '').split(' ')[0])
+    if series and series not in found:
+        found.append(series)
+    return found
+
+
 def remote_setting(sending):
     """(key, value) of the setting that decides where this branch is pushed, in Git's own order.
 
@@ -135,7 +168,10 @@ def check_brief(text):
     if '\0' in text:
         raise Problem('the brief contains a NUL byte')
     parts = re.split(r'(?m)^##[ \t]+(.+?)[ \t]*$', text)
-    found = {title.lower(): body.strip() for title, body in zip(parts[1::2], parts[2::2])}
+    found = {}
+    for title, body in zip(parts[1::2], parts[2::2]):
+        # The first one with text: a quoted file can repeat a heading, also an empty one.
+        found[title.lower()] = found.get(title.lower()) or body.strip()
     missing = [name for name in SECTIONS if not found.get(name.lower())]
     if missing:
         raise Problem('missing or empty section: ' + ', '.join(missing))
@@ -159,13 +195,14 @@ def save(args):
         raise Problem('the brief is not valid UTF-8: %s' % error)
     goal = check_brief(text)
     remote = pick_remote(args.remote, sending=True)  # A wrong name must fail before anything is stored.
-    dirty = uncommitted()
+    dirty, waiting = uncommitted(), unfinished()
     now = datetime.datetime.now(datetime.timezone.utc)
     device = 'android' if hasattr(sys, 'getandroidapilevel') or 'ANDROID_ROOT' in os.environ \
         else {'Darwin': 'macos'}.get(platform.system(), platform.system().lower())
     facts = ['## Recorded by handoff.py', '',
              '- Saved: %s on %s with %s' % (now.strftime('%Y-%m-%d %H:%M UTC'), device, args.harness),
              '- Branch: %s' % (branch() or '(detached HEAD)'), '- Commit: %s' % base,
+             *['- Unfinished on that device: %s' % name for name in waiting],
              '- Uncommitted files left behind: %d' % len(dirty), *file_list(dirty)]
     subject = 'handoff: ' + (goal if len(goal) <= 60 else goal[:57].rstrip() + '...')
     message = '\n'.join([subject, '', text, '', *facts, ''])
@@ -174,14 +211,16 @@ def save(args):
     # The zero old value makes Git refuse to replace an existing brief.
     out('update-ref', PREFIX + ident, commit, '0' * len(commit))
     print('saved %s on this device only' % ident)
+    if waiting:
+        print('WARNING: unfinished here and not included: %s' % one_line(', '.join(waiting)))
     if dirty:
         print('WARNING: %d uncommitted file(s) are not included; the brief contains only these names:' % len(dirty))
         print('\n'.join(file_list(dirty)))
     if remote:
         print('to share it (also sends commits not yet on the remote):')
-        print('  git push --no-follow-tags %s %s%s' % (shlex.quote(remote), PREFIX, ident))
+        print('  %s %s %s%s' % (PUSH, shlex.quote(remote), PREFIX, ident))
     else:
-        print('%s; to share it: git push --no-follow-tags REMOTE %s%s' % (no_remote(sending=True), PREFIX, ident))
+        print('%s; to share it: %s REMOTE %s%s' % (no_remote(sending=True), PUSH, PREFIX, ident))
 
 
 def is_brief(ident, kind, parents):
@@ -280,6 +319,8 @@ def listing(args):
         if not remote:
             raise Problem('%s; pass --remote NAME' % no_remote(sending=False))
         conflicts, ignored = import_briefs(remote)
+        others = [one_line(name) for name in rows('remote') if name != remote]
+        print('fetched from %s%s' % (one_line(remote), ', not from ' + ', '.join(others) if others else ''))
     found = briefs()
     if not found:
         print('no briefs on this device' + ('' if args.fetch else '; try list --fetch'))
