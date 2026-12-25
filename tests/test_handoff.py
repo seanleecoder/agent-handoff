@@ -328,6 +328,19 @@ class Handoff(unittest.TestCase):
         self.assertIn('1 uncommitted file(s)', output)
         self.assertIn('Uncommitted files here: 1', self.run_script(self.laptop, 'show', ident))
 
+    def test_fetch_says_which_remotes_it_did_not_ask(self):
+        self.assertIn('fetched from origin\n', self.run_script(self.phone, 'list', '--fetch'))
+        fork = self.home / 'fork.git'
+        self.git(self.home, 'clone', '--bare', self.remote, fork)
+        for clone in (self.laptop, self.phone):
+            self.git(clone, 'remote', 'add', 'fork', fork)
+        ident, output = self.save(self.laptop, '--remote', 'fork')
+        self.git(self.laptop, *re.search(r'git (push .*)', output).group(1).split())
+        listed = self.run_script(self.phone, 'list', '--fetch')
+        self.assertIn('fetched from origin, not from fork\n', listed)
+        self.assertNotIn(ident, listed)
+        self.assertIn(ident, self.run_script(self.phone, 'list', '--fetch', '--remote', 'fork'))
+
     def test_suggested_push_sends_no_tags(self):
         self.git(self.laptop, 'config', 'push.followTags', 'true')
         self.commit(self.laptop, 'b.txt', 'two')

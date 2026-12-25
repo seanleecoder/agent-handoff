@@ -282,6 +282,8 @@ def listing(args):
         if not remote:
             raise Problem('%s; pass --remote NAME' % no_remote(sending=False))
         conflicts, ignored = import_briefs(remote)
+        others = [one_line(name) for name in rows('remote') if name != remote]
+        print('fetched from %s%s' % (one_line(remote), ', not from ' + ', '.join(others) if others else ''))
     found = briefs()
     if not found:
         print('no briefs on this device' + ('' if args.fetch else '; try list --fetch'))
