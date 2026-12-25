@@ -45,7 +45,8 @@ files; if one is sensitive, tell the user before they push.
 4. Show the user the brief and the printed push command, including which remote it names. If the
    script names none, ask which one to use; do not pick one. **Run the push only if the
    user asked for it**; otherwise leave it to them. Without a push the brief stays on
-   this device, where another agent can already resume it.
+   this device, where another agent can already resume it. If Git refuses because a submodule's
+   commits are on no remote, tell the user; do not push the submodule or drop the check yourself.
 
 Outside a Git repository the script refuses. Give the user the brief as text instead.
 

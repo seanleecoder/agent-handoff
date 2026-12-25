@@ -21,6 +21,8 @@ IMPORTS = 'refs/handoff-import/'  # Fetched refs wait here, never among the save
 SECTIONS = ('Goal', 'State', 'Decisions', 'Checks', 'Next step')
 HARNESSES = ('claude', 'codex', 'antigravity', 'grok')
 SHOWN = 20
+# Without the check, commits missing from a submodule's remote go unnoticed until the code is opened elsewhere.
+PUSH = 'git push --no-follow-tags --recurse-submodules=check'
 STALE = 24 * 60 * 60  # Seconds after which an unfinished import can only be a leftover.
 # Briefs saved before microseconds were added have no fraction.
 ID = re.compile(r'([0-9]{8}-[0-9]{6})(\.[0-9]{6})?-[0-9a-f]{4}')
@@ -179,9 +181,9 @@ def save(args):
         print('\n'.join(file_list(dirty)))
     if remote:
         print('to share it (also sends commits not yet on the remote):')
-        print('  git push --no-follow-tags %s %s%s' % (shlex.quote(remote), PREFIX, ident))
+        print('  %s %s %s%s' % (PUSH, shlex.quote(remote), PREFIX, ident))
     else:
-        print('%s; to share it: git push --no-follow-tags REMOTE %s%s' % (no_remote(sending=True), PREFIX, ident))
+        print('%s; to share it: %s REMOTE %s%s' % (no_remote(sending=True), PUSH, PREFIX, ident))
 
 
 def is_brief(ident, kind, parents):

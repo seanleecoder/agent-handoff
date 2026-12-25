@@ -37,8 +37,9 @@ with `install.py --uninstall`. Repeat on each device.
 ## Move a brief to another device
 
 1. The agent saves the brief and shows a command like
-   `git push --no-follow-tags origin refs/handoff/20260102-030405.678901-ab12`. Nothing is sent
-   until you run it or ask the agent to.
+   `git push --no-follow-tags --recurse-submodules=check origin refs/handoff/20260102-030405.678901-ab12`.
+   Nothing is sent until you run it or ask the agent to. Git refuses if a submodule has commits that
+   are on none of its remotes: push them from the submodule first.
 2. On the other device, in a clone of the same repository, say "pick up where I left off".
    The agent fetches the briefs, compares the commit with that checkout and shows a
    `git worktree add` command that opens the code in a separate folder.

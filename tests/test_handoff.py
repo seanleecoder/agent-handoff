@@ -52,7 +52,7 @@ class Handoff(unittest.TestCase):
         unpushed = self.commit(self.laptop, 'b.txt', 'two')
         ident, output = self.save(self.laptop)
         self.assertIn('no briefs', self.run_script(self.phone, 'list', '--fetch'))
-        command = re.search(r'git push --no-follow-tags origin (refs/handoff/\S+)', output)
+        command = re.search(r'git push --no-follow-tags --recurse-submodules=check origin (refs/handoff/\S+)', output)
         self.git(self.laptop, 'push', 'origin', command.group(1))
         self.assertIn(ident, self.run_script(self.phone, 'list', '--fetch'))
         shown = self.run_script(self.phone, 'show')
@@ -108,8 +108,8 @@ class Handoff(unittest.TestCase):
     def test_several_remotes_leave_the_choice_to_the_user(self):
         self.git(self.laptop, 'remote', 'add', 'other', self.remote)
         self.git(self.laptop, 'checkout', '--detach')
-        self.assertIn('git push --no-follow-tags REMOTE', self.save(self.laptop)[1])
-        self.assertIn('git push --no-follow-tags other', self.save(self.laptop, '--remote', 'other')[1])
+        self.assertIn('git push --no-follow-tags --recurse-submodules=check REMOTE', self.save(self.laptop)[1])
+        self.assertIn('git push --no-follow-tags --recurse-submodules=check other', self.save(self.laptop, '--remote', 'other')[1])
         self.assertIn('pass --remote', self.run_script(self.laptop, 'list', '--fetch', code=1))
 
     def note(self, cwd, ident, message='handoff: note', author='Test', parent='HEAD'):
@@ -155,21 +155,21 @@ class Handoff(unittest.TestCase):
         for name in ('fork', 'mine'):
             self.git(self.laptop, 'init', '--bare', self.home / name)
             self.git(self.laptop, 'remote', 'add', name, self.home / name)
-        self.assertIn('git push --no-follow-tags origin', self.save(self.laptop)[1])
+        self.assertIn('git push --no-follow-tags --recurse-submodules=check origin', self.save(self.laptop)[1])
         self.git(self.laptop, 'config', 'remote.pushDefault', 'fork')
         ident, output = self.save(self.laptop)
-        self.assertIn('git push --no-follow-tags fork', output)
+        self.assertIn('git push --no-follow-tags --recurse-submodules=check fork', output)
         self.git(self.laptop, 'push', 'fork', 'refs/handoff/' + ident)
         self.git(self.laptop, 'update-ref', '-d', 'refs/handoff/' + ident)
         self.assertIn(ident, self.run_script(self.laptop, 'list', '--fetch'))
         self.git(self.laptop, 'config', 'branch.main.pushRemote', 'mine')
-        self.assertIn('git push --no-follow-tags mine', self.save(self.laptop)[1])
-        self.assertIn('git push --no-follow-tags origin', self.save(self.laptop, '--remote', 'origin')[1])
+        self.assertIn('git push --no-follow-tags --recurse-submodules=check mine', self.save(self.laptop)[1])
+        self.assertIn('git push --no-follow-tags --recurse-submodules=check origin', self.save(self.laptop, '--remote', 'origin')[1])
         self.git(self.laptop, 'config', 'branch.main.pushRemote', 'https://user:token@example.org/x')
         for shown in (self.save(self.laptop)[1], self.run_script(self.laptop, 'list', '--fetch', code=1)):
             self.assertIn('branch.main.pushRemote does not name a remote', shown)
             self.assertNotIn('token', shown)
-            self.assertNotIn('git push --no-follow-tags origin', shown)
+            self.assertNotIn('git push --no-follow-tags --recurse-submodules=check origin', shown)
 
     def test_fetch_never_removes_or_replaces_a_saved_brief(self):
         kept, shared = self.save(self.phone)[0], self.save(self.phone)[0]
@@ -253,15 +253,15 @@ class Handoff(unittest.TestCase):
         self.git(self.laptop, 'config', 'remote.pushDefault', 'upstream')
         self.git(self.laptop, 'tag', 'main')
         ident, output = self.save(self.laptop)
-        self.assertIn('git push --no-follow-tags fork', output)
+        self.assertIn('git push --no-follow-tags --recurse-submodules=check fork', output)
         self.assertIn('- Branch: main\n', self.run_script(self.laptop, 'show', ident).replace('> ', ''))
 
     def test_a_branch_pushed_to_this_repository_is_not_offered_a_remote(self):
         self.git(self.laptop, 'checkout', '-b', 'topic', '--track', 'main')
         output = self.save(self.laptop)[1]
         self.assertIn('branch.topic.remote keeps this branch in this repository; to share it: '
-                      'git push --no-follow-tags REMOTE', output)
-        self.assertIn('git push --no-follow-tags origin', self.save(self.laptop, '--remote', 'origin')[1])
+                      'git push --no-follow-tags --recurse-submodules=check REMOTE', output)
+        self.assertIn('git push --no-follow-tags --recurse-submodules=check origin', self.save(self.laptop, '--remote', 'origin')[1])
         self.run_script(self.laptop, 'list', '--fetch')  # Reading shares nothing, so the only remote will do.
 
     def test_only_commits_with_one_parent_are_briefs(self):
@@ -336,6 +336,26 @@ class Handoff(unittest.TestCase):
         self.git(self.laptop, *re.search(r'git (push .*)', output).group(1).split())
         self.assertEqual(self.git(self.remote, 'for-each-ref', '--format=%(refname)'),
                          'refs/handoff/%s\nrefs/heads/main' % ident)
+
+    def test_a_push_without_the_submodules_commits_is_refused(self):
+        self.git(self.home, 'config', '--global', 'protocol.file.allow', 'always')
+        library = self.home / 'library.git'
+        self.git(self.home, 'clone', '--bare', self.remote, library)
+        self.git(self.laptop, 'submodule', 'add', library, 'sub')
+        self.git(self.laptop, 'commit', '-m', 'sub')
+        self.git(self.laptop, 'push', 'origin', 'main')
+        self.commit(self.laptop / 'sub', 'b.txt', 'only here')
+        self.git(self.laptop, 'commit', '-am', 'bump')
+        for recurse in ('false', 'true'):  # With true, Git by itself also tries to push the brief's ref in the submodule.
+            self.git(self.laptop, 'config', 'submodule.recurse', recurse)
+            command = re.search(r'git (push .*)', self.save(self.laptop)[1]).group(1).split()
+            with self.assertRaises(subprocess.CalledProcessError) as refused:
+                self.git(self.laptop, *command)
+            self.assertIn('not be found on any remote:\n  sub', refused.exception.stderr)
+            self.assertEqual(self.git(self.remote, 'for-each-ref', 'refs/handoff'), '')
+        self.git(self.laptop / 'sub', 'push', 'origin', 'main')
+        self.git(self.laptop, *command)
+        self.assertIn(command[-1], self.git(self.remote, 'for-each-ref', 'refs/handoff'))
 
     def test_a_lost_commit_is_not_called_a_missing_one(self):
         ident, _ = self.save(self.laptop)
